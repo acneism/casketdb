@@ -676,6 +676,93 @@ func TestSecondOpenIsLocked(t *testing.T) {
 	}
 }
 
+func TestCorruptionBeforeTailPreservesFile(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir, testOptions())
+	put(t, db, "a", "one", 0)
+	put(t, db, "b", "two", 0)
+	mustClose(t, db)
+	path := lastDataFile(t, dir)
+	image, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int{headerSize + 1, 16, 20} {
+		bad := bytes.Clone(image)
+		bad[at] ^= 1
+		if err := os.WriteFile(path, bad, fileMode); err != nil {
+			t.Fatal(err)
+		}
+		db, err = Open(dir, testOptions())
+		if db != nil {
+			mustClose(t, db)
+		}
+		if !errors.Is(err, ErrCorrupt) {
+			t.Errorf("damaged byte %d: %v, want ErrCorrupt", at, err)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(bad, after) {
+			t.Fatalf("recovery changed damaged log: size %d -> %d, %v", len(bad), len(after), err)
+		}
+	}
+}
+
+func TestRejectRecordsInWrongLog(t *testing.T) {
+	key := keyInLog(2, 1, "misplaced")
+	member := memberRef{key: key, gen: 1, member: "m"}
+	for name, data := range map[string][]byte{
+		"record": appendRecord(nil, 0, 0, key, 0, nil),
+		"member": appendRecord(nil, flagMember, 0, member.recordKey(), 0, nil),
+		"part":   appendRecord(appendTxHeader(nil, 1, 2), 0, 0, key, 0, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			o := multiOptions(2)
+			mustClose(t, mustOpen(t, dir, o))
+			if err := os.WriteFile(lastFileOfLog(t, dir, 0), data, fileMode); err != nil {
+				t.Fatal(err)
+			}
+			db, err := Open(dir, o)
+			if db != nil {
+				mustClose(t, db)
+			}
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("misplaced %s: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestTruncatedHintFallsBackToData(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir, testOptions())
+	put(t, db, "a", "one", 0)
+	put(t, db, "b", "two", 0)
+	if err := db.Merge(); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, db)
+	ids, err := listIDs(logDir(dir), hintExt)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("merged hints: %v, %v", ids, err)
+	}
+	path := filepath.Join(logDir(dir), fileName(ids[0], hintExt))
+	for _, n := range []int64{hintHeaderSize + 1, 0} {
+		if err := os.Truncate(path, n); err != nil {
+			t.Fatal(err)
+		}
+		db = mustOpen(t, dir, testOptions())
+		func() {
+			defer mustClose(t, db)
+			expect(t, db, "a", "one")
+			expect(t, db, "b", "two")
+			logs, files, err := db.LinkFiles(t.TempDir())
+			if err != nil || !ValidSnapshot(logs, files) {
+				t.Fatalf("snapshot after hint fallback: %+v, %v", files, err)
+			}
+		}()
+	}
+}
+
 func TestCorruptionInOlderFileFails(t *testing.T) {
 	dir := t.TempDir()
 	db := mustOpen(t, dir, testOptions())
@@ -1363,6 +1450,31 @@ func TestProposedMembers(t *testing.T) {
 	}
 }
 
+func TestAppliedBatchClearsOldMemberProposals(t *testing.T) {
+	db := mustOpen(t, t.TempDir(), testOptions())
+	defer mustClose(t, db)
+	var batch []Op
+	for _, generation := range []uint64{1, 2} {
+		_, err := db.Propose(Keys("h"), 1, func(tx *Tx) error {
+			tx.PutKind("h", Table|4, tableValue(generation), 0)
+			tx.PutMember("h", "field", []byte("v"))
+			return nil
+		}, func(ops []Op) (uint64, error) {
+			batch = append(batch, ops...)
+			return generation, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Apply(batch, 2); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(db.kd.shard("h").proposedMembers); n != 0 {
+		t.Fatalf("%d stale proposed members after applying both generations", n)
+	}
+}
+
 func TestRandomMember(t *testing.T) {
 	db := mustOpen(t, t.TempDir(), testOptions())
 	defer mustClose(t, db)
@@ -1419,6 +1531,28 @@ func TestRandomMember(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestStickyFailureReportedBySyncAndClose(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir, testOptions())
+	put(t, db, "kept", "ok", 0)
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("previous write failed")
+	_ = db.fail(failure)
+	for name, err := range map[string]error{"write": write(db, "x", nil, 0), "sync": db.Sync()} {
+		if !errors.Is(err, failure) {
+			t.Errorf("%s after failure: %v", name, err)
+		}
+	}
+	if err := db.Close(); !errors.Is(err, failure) {
+		t.Errorf("close after failure: %v", err)
+	}
+	db = mustOpen(t, dir, testOptions())
+	defer mustClose(t, db)
+	expect(t, db, "kept", "ok")
 }
 
 func TestSystemState(t *testing.T) {
@@ -1713,7 +1847,7 @@ func FuzzScanner(f *testing.F) {
 		for {
 			r, err := s.next()
 			if err != nil {
-				if !errors.Is(err, io.EOF) && !errors.Is(err, errTorn) {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, errTorn) && !errors.Is(err, ErrCorrupt) {
 					t.Fatalf("scan failed with %v", err)
 				}
 				return

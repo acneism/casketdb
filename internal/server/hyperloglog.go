@@ -216,36 +216,38 @@ func sparseToDense(h []byte) ([]byte, bool) {
 	d := make([]byte, hllDenseSize)
 	copy(d, h[:hllHeader])
 	d[4] = hllDense
-	idx, ok := walkSparse(h, func(i int, v uint8) { denseSet(d[hllHeader:], i, v) })
-	return d, ok && idx == hllRegisters
+	ok := walkSparse(h, func(i int, v uint8) { denseSet(d[hllHeader:], i, v) })
+	return d, ok
 }
 
-func walkSparse(h []byte, set func(i int, v uint8)) (int, bool) {
+func walkSparse(h []byte, set func(i int, v uint8)) bool {
 	idx := 0
-	for p := hllHeader; p < len(h); {
+	for p := hllHeader; p < len(h); p++ {
+		var run int
+		var v uint8
 		switch op := h[p]; {
 		case isSparseZero(op):
-			idx += int(op&0x3f) + 1
-			p++
+			run = int(op&0x3f) + 1
 		case isSparseXZero(op):
-			if p+1 >= len(h) {
-				return idx, false
-			}
-			idx += (int(op&0x3f)<<8 | int(h[p+1])) + 1
-			p += 2
-		default:
-			run, v := sparseRun(op), sparseValue(op)
-			if idx+run > hllRegisters {
-				return idx, true
-			}
-			for range run {
-				set(idx, v)
-				idx++
-			}
 			p++
+			if p >= len(h) {
+				return false
+			}
+			run = (int(op&0x3f)<<8 | int(h[p])) + 1
+		default:
+			run, v = sparseRun(op), sparseValue(op)
 		}
+		if idx+run > hllRegisters {
+			return false
+		}
+		if v != 0 && set != nil {
+			for i := range run {
+				set(idx+i, v)
+			}
+		}
+		idx += run
 	}
-	return idx, true
+	return idx == hllRegisters
 }
 
 func hllAdd(h []byte, elem []byte) ([]byte, int) {
@@ -266,8 +268,7 @@ func mergeHLL(regs *[hllRegisters]uint8, h []byte) bool {
 		}
 		return true
 	}
-	idx, ok := walkSparse(h, func(i int, v uint8) { regs[i] = max(regs[i], v) })
-	return ok && idx == hllRegisters
+	return walkSparse(h, func(i int, v uint8) { regs[i] = max(regs[i], v) })
 }
 
 func hllSigma(x float64) float64 {
@@ -335,6 +336,9 @@ func cmdPFAdd(tx *bitcask.Tx, args [][]byte) (reply, error) {
 	}
 	updated := !found
 	if found {
+		if h[4] == hllSparse && !walkSparse(h, nil) {
+			return errorReply(errBadHLL), nil
+		}
 		h = bytes.Clone(h)
 	} else {
 		h = newHLL()
@@ -372,6 +376,9 @@ func cmdPFCount(tx *bitcask.Tx, args [][]byte) (reply, error) {
 			continue
 		}
 		if len(args) == 2 && h[15]&0x80 == 0 {
+			if h[4] == hllSparse && !walkSparse(h, nil) {
+				return errorReply(errBadHLL), nil
+			}
 			return intReply(int64(binary.LittleEndian.Uint64(h[8:hllHeader]))), nil
 		}
 		if !mergeHLL(&regs, h) {

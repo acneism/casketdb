@@ -17,6 +17,10 @@ type scriptFunc func(s *Server, c *client, tx *bitcask.Tx, args [][]byte) (reply
 
 var exactMath = lua.Math{Sin: libm.Sin, Cos: libm.Cos, Tan: libm.Tan, Asin: libm.Asin, Acos: libm.Acos, Atan: libm.Atan, Atan2: libm.Atan2}
 
+func newLuaEngine() *redis.Engine {
+	return redis.NewEngine(redis.Config{Version: redisVersion, VersionNum: redisVersionNum, Math: &exactMath})
+}
+
 var scriptKeys = keySpec{numkeys: 2}
 
 var scriptingCommands = map[string]command{
@@ -55,30 +59,40 @@ func cmdScript(s *Server, c *client, args [][]byte) reply {
 var functionChanges = map[string]bool{"load": true, "delete": true, "flush": true, "restore": true}
 
 func cmdFunction(s *Server, c *client, args [][]byte) reply {
-	if !functionChanges[strings.ToLower(string(args[1]))] {
+	sub := strings.ToLower(string(args[1]))
+	if !functionChanges[sub] {
 		return scriptReply{Reply: s.lua.Command(args, redis.Run{})}
 	}
-	s.aclMu.Lock()
-	defer s.aclMu.Unlock()
-	r := s.lua.Command(args, redis.Run{})
-	if r.Type == redis.ErrorReply {
-		return scriptReply{Reply: r}
-	}
-	if err := s.saveSystem(func(st *systemState) { st.Functions = s.lua.FunctionDump() }); err != nil {
-		s.loadSystem(s.db.System())
-		return storageError(err)
-	}
-	return scriptReply{Reply: r}
+	return s.changeSystem(func(st *systemState) (reply, bool) {
+		next := newLuaEngine()
+		flush := sub == "flush" || sub == "restore" && len(args) == 4 && strings.EqualFold(string(args[3]), "flush")
+		if !flush && st.Functions != nil {
+			if r := next.FunctionRestore(st.Functions, "FLUSH"); r.Type == redis.ErrorReply {
+				return scriptReply{Reply: r}, false
+			}
+		}
+		r := next.Command(args, redis.Run{})
+		if r.Type == redis.ErrorReply {
+			return scriptReply{Reply: r}, false
+		}
+		st.Functions = next.FunctionDump()
+		return scriptReply{Reply: r}, true
+	})
 }
 
-func (s *Server) loadFunctions(payload []byte) {
+func (s *Server) loadFunctions(payload []byte, usersChanged bool) bool {
 	if payload == nil {
 		s.lua.FunctionFlush()
-		return
+		return true
+	}
+	if usersChanged && bytes.Equal(payload, s.lua.FunctionDump()) {
+		return true
 	}
 	if r := s.lua.FunctionRestore(payload, "FLUSH"); r.Type == redis.ErrorReply {
 		s.log.Error("stored functions not loaded", "err", r.Str)
+		return false
 	}
+	return true
 }
 
 type scriptReply struct {

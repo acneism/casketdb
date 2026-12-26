@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"strconv"
@@ -360,6 +361,9 @@ func cmdSetRange(tx *bitcask.Tx, args [][]byte) (reply, error) {
 }
 
 func parseFloat(b []byte) (float64, bool) {
+	if bytes.IndexByte(b, '_') >= 0 {
+		return 0, false
+	}
 	f, err := strconv.ParseFloat(string(b), 64)
 	return f, err == nil && !math.IsNaN(f)
 }

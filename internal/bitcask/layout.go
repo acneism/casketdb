@@ -26,6 +26,56 @@ func groupDir(root string, i int) string {
 	return filepath.Join(root, fmt.Sprintf("log-%03d", i))
 }
 
+func ValidSnapshot(logs int, files []SnapshotFile) bool {
+	if logs < 1 || logs > numShards || len(files) < logs {
+		return false
+	}
+	seen := make(map[string]bool, len(files))
+	groups := make(map[string]bool, logs)
+	for _, f := range files {
+		if f.Size <= 0 || seen[f.Path] {
+			return false
+		}
+		seen[f.Path] = true
+		if f.Path == systemName {
+			continue
+		}
+		dir, name, ok := strings.Cut(f.Path, "/")
+		if !ok {
+			dir, name = "", f.Path
+		}
+		ext := filepath.Ext(name)
+		id, valid := parseID(name, ext)
+		if !valid || name != fileName(id, ext) {
+			return false
+		}
+		switch ext {
+		case dataExt:
+			groups[dir] = true
+		case hintExt:
+		default:
+			return false
+		}
+	}
+	for path := range seen {
+		if strings.HasSuffix(path, hintExt) && !seen[strings.TrimSuffix(path, hintExt)+dataExt] {
+			return false
+		}
+	}
+	if len(groups) != logs {
+		return false
+	}
+	if logs == 1 && groups[""] {
+		return true
+	}
+	for i := range logs {
+		if !groups[groupDir("", i)] {
+			return false
+		}
+	}
+	return true
+}
+
 func (db *DB) layout() ([]string, error) {
 	if db.opts.Logs < 0 || db.opts.Logs > numShards {
 		return nil, fmt.Errorf("%w: logs must be between 1 and %d", ErrLayout, numShards)

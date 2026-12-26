@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +31,129 @@ func TestACLSurvivesRestart(t *testing.T) {
 	d := dial(t, addr)
 	d.expect(status("OK"), "AUTH", "secret")
 	d.expect([]any{"carol", "default"}, "ACL", "USERS")
+}
+
+func TestACLChangesPreserveFunctions(t *testing.T) {
+	dir := t.TempDir()
+	var sha string
+	func() {
+		srv, db, addr := startServer(t, dir)
+		defer stopServer(t, srv, db)
+		c := dial(t, addr)
+		sha = c.do("SCRIPT", "LOAD", "return 7").(string)
+		c.expect("counter", "FUNCTION", "LOAD", counterLibrary)
+		c.expect(int64(1), "FCALL", "nextval", "0")
+		c.expect(status("OK"), "ACL", "SETUSER", "app", "on", ">pw", "+fcall")
+		app := dial(t, addr)
+		app.expect(status("OK"), "AUTH", "app", "pw")
+		app.expect(int64(2), "FCALL", "nextval", "0")
+		c.expect(status("OK"), "CONFIG", "SET", "requirepass", "saved")
+		c.expect(int64(3), "FCALL", "nextval", "0")
+		c.expect(int64(1), "ACL", "DELUSER", "app")
+		c.expect(status("OK"), "FLUSHDB")
+		c.expect(int64(4), "FCALL", "nextval", "0")
+		c.expect(int64(7), "EVALSHA_RO", sha, "0")
+	}()
+
+	srv, db, addr := startServerWith(t, dir, Config{RequirePass: "ignored"})
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(errReply("WRONGPASS"), "AUTH", "ignored")
+	c.expect(status("OK"), "AUTH", "saved")
+	c.expect([]any{"requirepass", ""}, "CONFIG", "GET", "requirepass")
+	c.expect([]any{"default"}, "ACL", "USERS")
+	c.expect(int64(1), "FCALL", "nextval", "0")
+	c.expect(errReply("NOSCRIPT"), "EVALSHA_RO", sha, "0")
+}
+
+func TestStoredPasswordVisibility(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(status("OK"), "CONFIG", "SET", "requirepass", "before")
+	c.expect(status("OK"), "ACL", "SETUSER", "other", "off")
+	c.expect([]any{"requirepass", "before"}, "CONFIG", "GET", "requirepass")
+	c.expect(status("OK"), "ACL", "SETUSER", "default", "resetpass", ">after")
+	c.expect([]any{"requirepass", ""}, "CONFIG", "GET", "requirepass")
+}
+
+func TestValidSystemImages(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	for _, cmd := range [][]string{{"FUNCTION", "LOAD", counterLibrary}, {"ACL", "SETUSER", "other", "off"}, {"FUNCTION", "FLUSH"}} {
+		if r, failed := c.do(cmd...).(errReply); failed {
+			t.Fatalf("%s: %s", cmd[1], r)
+		}
+		if err := ValidateSystem(db.System()); err != nil {
+			t.Fatalf("after %s: %v", cmd[1], err)
+		}
+	}
+}
+
+func TestACLSystemWithoutUsers(t *testing.T) {
+	dir := t.TempDir()
+	func() {
+		srv, db, addr := startServerWith(t, dir, Config{RequirePass: "initial"})
+		defer stopServer(t, srv, db)
+		c := dial(t, addr)
+		c.expect(status("OK"), "AUTH", "initial")
+		c.expect("counter", "FUNCTION", "LOAD", counterLibrary)
+		functions := db.System()
+		if storedUsers(functions) {
+			t.Fatal("FUNCTION LOAD persisted the startup password")
+		}
+		c.expect(status("OK"), "ACL", "SETUSER", "app", "on", "nopass", "+get")
+		c.expect(status("OK"), "CONFIG", "SET", "requirepass", "changed")
+		if err := db.SetSystem(functions); err != nil {
+			t.Fatal(err)
+		}
+		c.expect([]any{"default"}, "ACL", "USERS")
+		c.expect([]any{"requirepass", "initial"}, "CONFIG", "GET", "requirepass")
+		fresh := dial(t, addr)
+		fresh.expect(errReply("WRONGPASS"), "AUTH", "changed")
+		fresh.expect(status("OK"), "AUTH", "initial")
+	}()
+
+	srv, db, addr := startServerWith(t, dir, Config{RequirePass: "restart"})
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(errReply("NOAUTH"), "PING")
+	c.expect(status("OK"), "AUTH", "restart")
+	c.expect(int64(1), "FCALL", "nextval", "0")
+	c.expect(status("OK"), "ACL", "SETUSER", "app", "on")
+	if err := db.SetSystem(nil); err != nil {
+		t.Fatal(err)
+	}
+	c.expect([]any{"default"}, "ACL", "USERS")
+	c.expect([]any{}, "FUNCTION", "LIST")
+}
+
+func TestACLLoadsWithInvalidFunctionEncoding(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newUsers("saved").encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := append([]byte(`{"functions":"!",`), b[1:]...)
+	if err := os.WriteFile(filepath.Join(dir, "SYSTEM"), bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, db, addr := startServer(t, dir)
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(errReply("NOAUTH"), "PING")
+	c.expect(status("OK"), "AUTH", "saved")
+	if !storedUsers(bad) {
+		t.Fatal("invalid function encoding hid the stored users")
+	}
+	if err := db.SetSystem([]byte(`{"functions":"YmFk"}`)); err != nil {
+		t.Fatal(err)
+	}
+	fresh := dial(t, addr)
+	fresh.expect(errReply("NOAUTH"), "PING")
+	fresh.expect(status("OK"), "AUTH", "saved")
 }
 
 func FuzzACLRules(f *testing.F) {

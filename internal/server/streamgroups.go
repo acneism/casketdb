@@ -14,7 +14,7 @@ const errBusyGroup = "BUSYGROUP Consumer Group name already exists"
 
 var streamGroupCommands = map[string]command{
 	"xgroup":     {arity: -2, kind: kindWrite, keys: keySpec{first: 2, last: 2, step: 1}, acl: catStream, tx: cmdXGroup},
-	"xreadgroup": {arity: -7, kind: kindWrite, keys: keySpec{streams: true}, acl: catStream | catBlocking, tx: cmdXReadGroup, blocks: true},
+	"xreadgroup": {arity: -7, kind: kindWrite, keys: keySpec{streams: true, grouped: true}, acl: catStream | catBlocking, tx: cmdXReadGroup, blocks: true},
 	"xack":       {arity: -4, kind: kindWrite, keys: oneKey, acl: catStream | catFast, tx: cmdXAck},
 	"xpending":   {arity: -3, kind: kindRead, keys: oneKey, acl: catStream, tx: cmdXPending},
 	"xclaim":     {arity: -6, kind: kindWrite, keys: oneKey, acl: catStream | catFast, tx: cmdXClaim},

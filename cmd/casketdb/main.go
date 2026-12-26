@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -99,9 +100,6 @@ func main() {
 	for _, name := range shadowed {
 		logger.Warn("environment variable ignored, the command-line flag wins", "variable", name)
 	}
-	if cfg.raftDir == "" {
-		cfg.raftDir = filepath.Join(cfg.dir, "raft")
-	}
 	switch {
 	case err == nil && cfg.relogTo != "":
 		err = relog(logger, cfg)
@@ -114,7 +112,28 @@ func main() {
 	}
 }
 
+func (cfg config) validateStorage() error {
+	switch {
+	case cfg.dir == "":
+		return errors.New("-dir must not be empty")
+	case cfg.opts.Logs < 0 || cfg.opts.Logs > bitcask.MaxLogs:
+		return fmt.Errorf("-logs must be between 0 and %d", bitcask.MaxLogs)
+	case cfg.opts.MaxFileSize <= 0:
+		return errors.New("-max-file-size must be positive")
+	case !(cfg.opts.MergeRatio >= 0 && cfg.opts.MergeRatio <= 1):
+		return errors.New("-merge-ratio must be between 0 and 1")
+	case cfg.opts.MergeMinBytes < 0:
+		return errors.New("-merge-min-bytes must not be negative")
+	case cfg.opts.MergeInterval < 0:
+		return errors.New("-merge-interval must not be negative")
+	}
+	return nil
+}
+
 func relog(logger *slog.Logger, cfg config) error {
+	if err := cfg.validateStorage(); err != nil {
+		return err
+	}
 	if _, err := os.Stat(cfg.dir); err != nil {
 		return err
 	}
@@ -123,6 +142,8 @@ func relog(logger *slog.Logger, cfg config) error {
 	}
 	opts := cfg.opts
 	opts.Sync, opts.MergeInterval, opts.ExpireInterval = bitcask.SyncNo, 0, 0
+	opts.DeferExpiry = true
+	opts.ValidateSystem = server.ValidateSystem
 	src := opts
 	src.Logs = 0
 	from, err := bitcask.Open(cfg.dir, src)
@@ -150,28 +171,50 @@ func relog(logger *slog.Logger, cfg config) error {
 }
 
 func run(logger *slog.Logger, cfg config) error {
+	if err := cfg.validateStorage(); err != nil {
+		return err
+	}
+	switch {
+	case cfg.maxClients < 0:
+		return errors.New("-maxclients must not be negative")
+	case cfg.timeout < 0:
+		return errors.New("-timeout must not be negative")
+	case cfg.maxBulk <= 0:
+		return errors.New("-proto-max-bulk-len must be positive")
+	}
+	rc, err := cfg.replicaConfig(logger)
+	if err != nil {
+		return err
+	}
 	policy, err := bitcask.ParseSyncPolicy(cfg.fsync)
 	if err != nil {
 		return err
 	}
 	cfg.opts.Sync = policy
+	cfg.opts.DeferExpiry = rc != nil
+	cfg.opts.ValidateSystem = server.ValidateSystem
 
 	started := time.Now()
 	db, err := bitcask.Open(cfg.dir, cfg.opts)
 	if err != nil {
 		return err
 	}
+	if rc == nil {
+		if err := replica.CheckStandalone(db, filepath.Join(cfg.dir, "raft")); err != nil {
+			return errors.Join(err, db.Close())
+		}
+	}
 	st := db.Stats()
 	logger.Info("database loaded", "dir", cfg.dir, "keys", st.Keys, "logs", st.Logs, "files", st.DataFiles, "took", time.Since(started).Round(time.Millisecond))
 	warnIfShared(logger, cfg.dir)
 
 	var rep *replica.Node
-	if cfg.raftID != "" {
-		if rep, err = openReplica(cfg, db, logger); err != nil {
+	if rc != nil {
+		if rep, err = replica.Open(db, *rc); err != nil {
 			return errors.Join(err, db.Close())
 		}
 		logger.Info("raft started", "id", cfg.raftID, "peers", cfg.raftPeers)
-		warnIfShared(logger, cfg.raftDir)
+		warnIfShared(logger, rc.Dir)
 		if cfg.raftNoFsync {
 			logger.Warn("raft log fsync is disabled (-raft-unsafe-no-fsync): a power loss can lose acknowledged writes")
 		}
@@ -350,14 +393,34 @@ func newLogger(level, format string) (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts)), err
 }
 
-func openReplica(cfg config, db *bitcask.DB, logger *slog.Logger) (*replica.Node, error) {
-	peers, err := replica.ParsePeers(cfg.raftPeers)
-	if err != nil {
-		return nil, err
+func (cfg config) replicaConfig(logger *slog.Logger) (*replica.Config, error) {
+	switch {
+	case cfg.raftTimeout < 100*time.Millisecond:
+		return nil, errors.New("-raft-election-timeout must be at least 100ms")
+	case cfg.raftDrift < 0 || math.IsNaN(cfg.raftDrift) || math.IsInf(cfg.raftDrift, 0):
+		return nil, errors.New("-raft-max-clock-drift must be finite and non-negative")
 	}
 	reads, err := replica.ParseReadMode(cfg.raftReads)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("-raft-reads: %w", err)
+	}
+	if cfg.raftID == "" {
+		if cfg.raftPeers != "" || cfg.raftJoin || cfg.raftNoFsync || reads != replica.ReadLocal ||
+			cfg.raftDir != "" || cfg.raftListen != "" || cfg.raftCluster != "" ||
+			cfg.raftCert != "" || cfg.raftKey != "" || cfg.raftCA != "" {
+			return nil, errors.New("replication settings require -raft-id and -raft-peers")
+		}
+		return nil, nil
+	}
+	peers, err := replica.ParsePeers(cfg.raftPeers)
+	if err != nil {
+		return nil, fmt.Errorf("-raft-peers: %w", err)
+	}
+	if _, ok := peers[cfg.raftID]; !ok {
+		return nil, errors.New("-raft-peers must include -raft-id")
+	}
+	if cfg.raftDir == "" {
+		cfg.raftDir = filepath.Join(cfg.dir, "raft")
 	}
 	var tlsConfig *tls.Config
 	switch {
@@ -368,7 +431,7 @@ func openReplica(cfg config, db *bitcask.DB, logger *slog.Logger) (*replica.Node
 	case cfg.raftCert != "" || cfg.raftKey != "" || cfg.raftCA != "":
 		return nil, errors.New("-raft-tls-cert, -raft-tls-key and -raft-tls-ca go together")
 	}
-	return replica.Open(db, replica.Config{
+	return &replica.Config{
 		ID:              cfg.raftID,
 		Peers:           peers,
 		Listen:          cfg.raftListen,
@@ -381,7 +444,7 @@ func openReplica(cfg config, db *bitcask.DB, logger *slog.Logger) (*replica.Node
 		Join:            cfg.raftJoin,
 		ElectionTimeout: cfg.raftTimeout,
 		ClusterID:       cfg.raftCluster,
-	})
+	}, nil
 }
 
 func closeStore(rep *replica.Node, db *bitcask.DB) error {

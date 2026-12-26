@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 )
@@ -19,6 +20,37 @@ func pendingWithoutIdle(t *testing.T, c *testConn, args ...string) []any {
 		item[2] = int64(0)
 	}
 	return got
+}
+
+func TestStreamReadKeys(t *testing.T) {
+	for _, line := range []string{
+		"XREADGROUP GROUP STREAMS c COUNT 1 STREAMS a b > >",
+		"xreadgroup BLOCK 0 GROUP g sTrEaMs NOACK streams a b 0 >",
+		"XREAD COUNT 1 STREAMS a b 0 0",
+	} {
+		args := bytes.Fields([]byte(line))
+		cmd, _ := lookup(args[0])
+		if got := cmd.keys.extract(args, []string{"previous"}); !reflect.DeepEqual(got, []string{"previous", "a", "b"}) {
+			t.Errorf("keys for %q = %q, want [previous a b]", line, got)
+		}
+	}
+}
+
+func TestXReadGroupKeyPermissions(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	admin, c := dial(t, addr), dial(t, addr)
+	ok := status("OK")
+	admin.expect(ok, "ACL", "SETUSER", "reader", "on", ">pw", "~in:*", "+xreadgroup", "+multi", "+exec")
+	c.expect(ok, "AUTH", "reader", "pw")
+	admin.expect("1-0", "XADD", "in:s", "1-0", "f", "v")
+	admin.expect(ok, "XGROUP", "CREATE", "in:s", "STREAMS", "0")
+	c.expect(ok, "MULTI")
+	c.expect(status("QUEUED"), "XREADGROUP", "GROUP", "STREAMS", "c", "STREAMS", "in:s", ">")
+	c.expect([]any{[]any{[]any{"in:s", []any{entry("1-0", "f", "v")}}}}, "EXEC")
+
+	admin.expect(ok, "ACL", "SETUSER", "reader", "~STREAMS")
+	c.expect(errReply("NOPERM No permissions to access a key"), "XREADGROUP", "GROUP", "g", "STREAMS", "STREAMS", "in:s", "other", ">", ">")
 }
 
 func TestStreamGroups(t *testing.T) {

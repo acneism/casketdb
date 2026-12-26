@@ -20,6 +20,26 @@ func clampRange(start, end, n int64, early bool) (int64, int64, bool) {
 	return start, end, start <= end
 }
 
+func TestFloatDigitSeparators(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	ok, queued := status("OK"), status("QUEUED")
+	c.expect(int64(1), "HSET", "h", "f", "2")
+	c.expect(int64(1), "GEOADD", "geo", "0", "0", "here")
+	c.expect(ok, "MULTI")
+	c.expect(queued, "SET", "s", "1_0", "PX", "60000")
+	c.expect(queued, "INCRBYFLOAT", "s", "1")
+	c.expect(queued, "HINCRBYFLOAT", "h", "f", "1e0_1")
+	c.expect(queued, "GEOSEARCHSTORE", "s", "geo", "FROMMEMBER", "here", "BYRADIUS", "1_0", "m")
+	c.expect(queued, "GET", "s")
+	c.expect(queued, "PTTL", "s")
+	c.expect(queued, "HGET", "h", "f")
+	c.expect([]any{ok, errReply(errNotFloat), errReply(errNotFloat), errReply("ERR need numeric radius"), "1_0", int64(60000), "2"}, "EXEC")
+	c.expect("1_0", "GET", "s")
+	c.expect("2", "HGET", "h", "f")
+}
+
 func TestStringModel(t *testing.T) {
 	srv, db, addr := startServer(t, t.TempDir())
 	defer stopServer(t, srv, db)

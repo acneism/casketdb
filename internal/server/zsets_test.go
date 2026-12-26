@@ -164,6 +164,23 @@ func TestSortedSets(t *testing.T) {
 	c.expect(errReply(errNotFloat), "ZADD", "str", "x", "a")
 }
 
+func TestSortedSetInvalidScoreInMulti(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	member := strings.Repeat("x", maxListpackItem+1)
+	c.expect(int64(1), "ZADD", "z", "2", member)
+	c.expect("skiplist", "OBJECT", "ENCODING", "z")
+	c.expect(status("OK"), "MULTI")
+	c.expect(status("QUEUED"), "ZADD", "z", "1", "first")
+	c.expect(status("QUEUED"), "ZADD", "z", "3", member, "1_0", "bad")
+	c.expect(status("QUEUED"), "ZREMRANGEBYSCORE", "z", "-inf", "1_0")
+	c.expect(status("QUEUED"), "ZRANGE", "z", "0", "-1", "WITHSCORES")
+	want := strs("first", "1", member, "2")
+	c.expect([]any{int64(1), errReply(errNotFloat), errReply("ERR min or max is not a float"), want}, "EXEC")
+	c.expect(want, "ZRANGE", "z", "0", "-1", "WITHSCORES")
+}
+
 func TestSortedSetTable(t *testing.T) {
 	dir := t.TempDir()
 	srv, db, addr := startServer(t, dir)

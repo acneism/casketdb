@@ -41,11 +41,18 @@ CasketDB is configured with command-line flags or the matching [environment vari
 | `-raft-reads` | `local` | Read consistency in a cluster: `local` (may be stale), `linearizable` or `lease`, see [consistent reads](replication.md#consistent-reads) |
 | `-raft-max-clock-drift` | `0.1` | Largest relative difference between node clock rates that `-raft-reads lease` tolerates |
 
-Sizes are given in bytes, for example `-max-file-size 134217728` for 128 MB. Durations use Go syntax: `30s`, `5m`.
+Sizes are given in bytes, for example `-max-file-size 134217728` for 128 MiB. Durations use Go syntax: `30s`, `5m`.
+
+Before opening the database, the server checks these settings:
+
+- `-dir` must not be empty. `-logs` is `0` or a number from 1 to 1024. `-max-file-size` and `-proto-max-bulk-len` must be positive. The latter does not raise the [63 MiB Raft proposal limit](replication.md#writes-on-the-leader).
+- `-maxclients`, `-timeout`, `-merge-min-bytes` and `-merge-interval` must not be negative. `-merge-ratio` must be between 0 and 1 inclusive.
+- `-raft-id` and `-raft-peers` go together. The peer list must include this node. Do not set a Raft directory, listen address, cluster ID, TLS options, join mode, unsafe fsync or non-local reads on a standalone server.
+- `-raft-election-timeout` must be at least `100ms`. `-raft-max-clock-drift` must be finite and non-negative. Neither floating-point setting accepts `NaN` or infinity.
 
 ## Environment
 
-Every flag can also come from an environment variable: `CASKETDB_` and the flag name in upper case, with dashes turned into underscores. `-raft-peers` is `CASKETDB_RAFT_PEERS`, `-appendfsync` is `CASKETDB_APPENDFSYNC`. A flag on the command line wins over the variable, and the server logs a warning naming the variable it ignored. A value the flag does not accept stops the server with the variable's name in the error.
+Every flag can also come from an environment variable: `CASKETDB_` and the flag name in upper case, with dashes turned into underscores. `-raft-peers` is `CASKETDB_RAFT_PEERS`, `-appendfsync` is `CASKETDB_APPENDFSYNC`. A flag on the command line wins over the variable, and the server logs a warning naming the variable it ignored. A value that cannot be parsed stops startup with the variable's name in the error. A range or combination error refers to the corresponding flags.
 
 `appendfsync` and `proto-max-bulk-len` can also be changed at runtime with [`CONFIG SET`](commands.md#server-commands), on one node and until restart. `CONFIG SET requirepass` stores the password of the `default` user with the other users, see [access control](commands.md#access-control).
 
@@ -107,7 +114,7 @@ casketdb -addr 127.0.0.1:6383 -dir n3 -raft-id n3 -raft-peers n1=127.0.0.1:7001,
 | Replication | `role` (`master` on the leader and on a single node, `slave` on followers), `raft_state`, `raft_term`, `raft_commit_index`, `raft_applied_index`, `raft_first_index`, `raft_last_index`, `raft_snapshot_index`, `raft_leader_id`, `raft_leader_addr`, `raft_membership` (`voter`, `learner`, `removed` or `none`), `raft_voters`, `raft_learners`, and on the leader `raft_peer<N>` for each other member, see [finding the leader](replication.md#finding-the-leader) |
 | Keyspace | `db0:keys=…,expires=…` |
 
-`bitcask_total_bytes` minus `bitcask_live_bytes` is the space a merge can reclaim.
+`bitcask_total_bytes` minus `bitcask_live_bytes` estimates the space a merge can reclaim. The keyspace counters describe the index and may include expired keys awaiting removal.
 
 ## Shutdown
 

@@ -37,6 +37,7 @@ type testNode struct {
 	tls     *tls.Config
 	tune    func(*node.Config)
 	cluster string
+	now     func() time.Time
 }
 
 var tuning = testTuning
@@ -56,6 +57,8 @@ func (tn *testNode) start(t testing.TB) {
 	t.Helper()
 	opts := bitcask.DefaultOptions()
 	opts.Logs = 2
+	opts.DeferExpiry = true
+	opts.Now = tn.now
 	db, err := bitcask.Open(filepath.Join(tn.dir, "data"), opts)
 	if err != nil {
 		t.Fatal(err)
@@ -331,8 +334,8 @@ func FuzzEntry(f *testing.F) {
 }
 
 func FuzzSnapshotInfo(f *testing.F) {
-	info := appendFileList(nil, 4, 2)
-	info = appendFileEntry(info, bitcask.SnapshotFile{Path: "log-000/000001.data", Size: 100})
+	info := appendFileList(nil, 1, 2)
+	info = appendFileEntry(info, bitcask.SnapshotFile{Path: "log-000/000000001.data", Size: 100})
 	info = appendFileEntry(info, bitcask.SnapshotFile{Path: "SYSTEM", Size: 12})
 	f.Add(info)
 	f.Add(append(appendFileList(nil, 1, 1), 5, '.', '.', '/', 'x', 'y', 1))

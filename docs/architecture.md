@@ -4,13 +4,13 @@ This document is for contributors. It explains how CasketDB is built and what it
 
 ## Packages
 
-The storage engine knows nothing about the network or replication, and the protocol layer knows nothing about commands. Only `internal/replica` has an external dependency, the Raft library; everything else uses the Go standard library. The fault-injection tests in `cmd/casketdb` also use Porcupine.
+The storage engine and the protocol layer use only the Go standard library. `internal/replica` uses github.com/acneism/raft. `internal/server` uses github.com/acneism/lua for scripts and functions and github.com/acneism/lua-libm for trigonometry. The fault-injection tests in `cmd/casketdb` also use Porcupine.
 
 | Package | Responsibility |
 | --- | --- |
 | `cmd/casketdb` | Flags, startup, clean shutdown on SIGINT/SIGTERM |
-| `internal/server` | TCP server, one goroutine per connection, command table, MULTI/EXEC/WATCH, AUTH, glob matching, Lua scripts through github.com/acneism/lua. A data command is a function `(tx, args) → reply`; the reply is written after the locks are released. A script runs in one transaction, and `redis.call` runs commands on it, see [ADR 13](adr/0013-lua-scripting.md) |
-| `internal/resp` | RESP2 reader (arrays and inline commands) and writer, protocol limits |
+| `internal/server` | TCP server, one goroutine per connection, command table, MULTI/EXEC/WATCH, AUTH, glob matching, Lua scripts and functions. A data command is a function `(tx, args) → reply`; the reply is written after the locks are released. A script runs in one transaction, and `redis.call` runs commands on it, see [ADR 13](adr/0013-lua-scripting.md) |
+| `internal/resp` | Reads arrays of bulk strings and inline commands, enforces protocol limits and writes RESP2 or RESP3 replies. Connections start in RESP2; `HELLO 3` switches to RESP3 |
 | `internal/bitcask` | Data files, key index, transactions, group commit, expiry, merge, directory lock |
 | `internal/replica` | Raft node on top of the engine: state machine, snapshots, leadership tracking |
 | `internal/clock` | Manual clock for tests |
@@ -21,13 +21,13 @@ The key index (keydir) is 1024 shards of `map[string]entry`, chosen by FNV-1a of
 
 ## Transactions
 
-Every command, and every EXEC, is one transaction. A transaction declares its scope up front:
+A data command, a batch of pipelined writes or an EXEC runs in one transaction. A transaction declares its scope up front:
 
 - `Keys(k1, k2, …)` locks only the shards of those keys;
 - `All()` locks every shard;
-- `Shardwise()` is read-only and locks one shard at a time, for SCAN and DBSIZE outside MULTI.
+- `Shardwise()` is read-only and locks one shard at a time, for KEYS, SCAN and DBSIZE outside MULTI.
 
-Touching a key outside the scope fails with `ErrNotLocked`. A transaction tries the locks of its shards in ascending order without waiting. If a shard is busy, it releases the shards it holds, waits for that one, and tries the rest again. This keeps transactions from queueing behind one another in long chains. After four such rounds it locks the shards in ascending order and waits, which cannot deadlock. The server takes a command's keys from its key specification, as Redis does: first, last and step (GET is 1,1,1; MGET is 1,−1,1; MSET is 1,−1,2). EXEC locks the union of the queued keys and the watched keys.
+Touching an unlocked shard fails with `ErrNotLocked`; the server retries with `All()`. A transaction tries the locks of its shards in ascending order without waiting. If a shard is busy, it releases the shards it holds, waits for that one, and tries the rest again. This keeps transactions from queueing behind one another in long chains. After four such rounds it locks the shards in ascending order and waits, which cannot deadlock. The server takes a command's keys from its key specification, as Redis does: first, last and step (GET is 1,1,1; MGET is 1,−1,1; MSET is 1,−1,2). EXEC locks the union of the queued keys and the watched keys.
 
 Lock order: log `mergeMu` → shards → `txGate` → log `logMu` → `filesMu` → `wmu`; the queue mutex and the overlay are leaves.
 
@@ -39,7 +39,7 @@ Each log has its own active file, write queue, group-commit leader, fsync and me
 
 A batch that touches several logs uses two-phase commit. Each part starts with a header carrying a transaction id and the number of parts; after all parts are written, a commit record with the same id goes to every involved log. The transaction holds `txGate` for reading and its shard locks until all commit records are written. Recovery keeps a batch if any log has its commit record and rolls it back otherwise.
 
-A pipelined batch of commands that each touch one key skips the two-phase commit. Its part in each log commits on its own, as separate commands would, and its shard locks are released before the parts are written. Redis does not make a pipeline atomic either. MULTI/EXEC and commands with several keys keep the two-phase commit.
+Without Raft, a pipelined batch of single-key writes other than scripts skips the two-phase commit. Its part in each log commits on its own, as separate commands would, and its shard locks are released before the parts are written. Redis does not make a pipeline atomic either. MULTI/EXEC and commands with several keys keep the two-phase commit.
 
 ## Reads
 
@@ -49,31 +49,58 @@ Sealed data files are memory-mapped read-only. The mapping is created on load, o
 
 The time source is `Options.Now` (`time.Now` by default); tests use the manual clock from `internal/clock`. A transaction reads the time once, so every command in an EXEC sees the same "now".
 
-Keys expire lazily: an expired key reads as missing. Every 100 ms an active cycle walks the shards in a circle, skipping shards without TTL keys. A cycle stops after 16 shards with TTL keys if no more than 25% of the checked keys had expired, or after 1 ms. A full pass takes at most 64 cycles, about 6.4 s. Active expiry removes keys from the index without writing tombstones; on load, an expired record acts as a tombstone.
+A nonzero `expireAt` at or before the transaction's local time makes the key read as missing. Reading it does not remove it. By default an active cycle runs every 100 ms, walking the shards in a circle and skipping shards without TTL keys. Between shards it checks a 1 ms budget and stops after at least 16 shards with TTL keys if no more than 25% of the TTLs checked had expired. These are scan budgets, not a bound on the time to remove a key.
+
+Without Raft, the cycle rechecks candidates under the shard's write lock and removes expired keys from the index without writing tombstones. Merge can drop them too, and on load an expired record acts as a tombstone.
+
+With `-raft-id`, `cmd/casketdb` sets `Options.DeferExpiry` before opening the database. Load, merge, `Apply` and `Dump` use `retentionTime()` (`math.MinInt64`) instead of wall time for expiry. This keeps the key and its collection members through replay, snapshot restore and `CopyTo`. `-relog-to` sets the option on both databases. Client transactions still use local time: `Tx.Len` subtracts expired keys in shards with TTLs for DBSIZE, while `DB.Len` and `Stats` count indexed keys.
+
+With deferred expiry the cycle does nothing until the ready leader installs `Node.Update` with `SetExpiryWriter`. The cycle collects candidates under read locks, aiming for 1 MiB per batch, then rechecks them in a write transaction. It skips keys with a proposal in the same term and stages ordinary deletes for keys still expired. Each node drops the key and its member table on apply. A delayed PERSIST can therefore clear a collection's deadline without resending its members. See [ADR 14](adr/0014-replicated-expiry.md).
 
 ## Merge
 
 Merge runs per log:
 
 1. Under `txGate` and the log lock, take the boundary B = id of the active file and N = number of files up to B. The new active file gets id B+N+1; ids B+1…B+N are reserved for the result.
-2. Without locks, read files up to B. A record is live if the key index still points to it and it has not expired. Live records are copied to `merge/` with hint files; transaction headers, commit records and index marks are dropped.
-3. Fsync the new files and write `merge/MERGED` with B.
+2. Read files up to B, checking under each shard's read lock that the key index or member table still points to the record. Skip expired keys only when expiry is not deferred. Live records are copied to `merge/` with hint files; transaction headers, commit records and index marks are dropped.
+3. Fsync the new files and sync the log through the writes queued during the scan. A newer write can already have displaced a record in the index, so it must be durable before writing `merge/MERGED` with B.
 4. Move the files into the log directory, repoint unchanged index entries, delete files up to B, delete `merge/`.
 
 Step 4 is idempotent and is completed on the next start. `merge/` without `MERGED` is deleted. Before merge or FLUSHDB drops files, the current Raft index mark is carried into the new active file.
 
 ## Replication
 
-`internal/replica` has two files. `replica.go` wraps a `node.Node` from github.com/acneism/raft and gives the server `Update`, `Flush` and `Status`. It watches leadership events: on every event it drops proposed values, and it accepts writes only after the `Ready` event of its own term. `fsm.go` implements the library's `StateMachine`:
+`internal/replica` wraps a `node.Node` from github.com/acneism/raft. Before `node.HasState`, it takes a separate `bitcask.LockDir` on the Raft directory. It releases the lock on open failure or `Close`. Without Raft state, both bootstrap and `-raft-join` fail if `db.Len()` is nonzero, `db.System()` is not nil or `db.DurableIndex()` is nonzero.
 
-- `Apply` merges consecutive operation entries into one `db.Apply` transaction, in log order; a FLUSHDB entry or a system entry breaks the batch. An entry that writes a typed value has its own kind, which carries the type of each operation; a node too old to know it stops instead of storing the value as a string. A system entry, which holds users and function libraries, replaces `SYSTEM` through `db.SetSystem`. Then it calls `db.MarkApplied` with the last index.
+On each leadership event the node disables the expiry writer and drops proposed values. Only a `Ready` event for its own leadership enables writes and the expiry writer for that term.
+
+`fsm.go` implements the library's `StateMachine`:
+
+- `Apply` merges consecutive operation entries into one `db.Apply` transaction, in log order; a flush, system or publish entry breaks the batch. An entry that writes a typed value has its own kind, which carries the type of each operation; a node too old to know it stops instead of storing the value as a string. A system entry replaces `SYSTEM` through `db.SetSystem`; a publish entry delivers a message to local subscribers. After the batch, `Apply` calls `db.MarkApplied` with the last index.
 - `DurableIndex` returns `db.DurableIndex()`.
-- `Snapshot` calls `db.LinkFiles`, which syncs, then hard-links every data and hint file under `txGate`, and writes the file list with lengths to `casketdb-snapshot`.
-- `Restore` copies the listed prefixes into a temporary database, opens it with the normal loader, flushes the main database, copies the keys in batches of 1024 and syncs with the snapshot index marked.
+- `Snapshot` and `Restore` transfer the state at an applied index, as described [below](#snapshots).
 
-`ReadBarrier` implements consistent reads: with `-raft-reads linearizable` or `lease`, the server calls it before every read transaction. It asks the library for a read index (`ReadIndex`), waits until the node has applied that index (`WaitApplied`) and returns; the read then runs against the local engine. The library resolves a read index before the entries up to it are applied, so the wait is required.
+`Node.View` runs `ReadBarrier` before the local read transaction, including WATCH and read-only EXEC. With `-raft-reads linearizable` or `lease`, the barrier asks the library for a read index (`ReadIndex`) and waits until the node has applied at least that index (`WaitApplied`). The index can be confirmed before the entries are applied. Local reads skip the round trip, not the snapshot installation check.
 
 The engine side of speculative writes is `db.Propose(scope, term, fn, publish)`: the transaction hands its operations to `publish`, which proposes them to Raft, and stages the values as proposed instead of writing them. Proposed values are visible only to writers of the same term. `db.Apply(ops, upTo)` writes replicated operations and clears proposed marks up to `upTo`; `db.DropProposed` clears all of them.
+
+`Node.propose` checks the encoded length before `ProposeIn`. The 63 MiB limit includes the entry kind and all operation data and overhead. It also applies to `SYSTEM` and publish entries. `ErrProposalTooLarge` leaves the rejected changes out of both the Raft log and the proposed values.
+
+### Snapshots
+
+`Snapshot` calls `db.LinkFiles`, which syncs, then under `txGate` hard-links nonempty data files, their hints and `SYSTEM` if present, falling back to copying. `casketdb-snapshot` lists the log count, file names and lengths. A linked active file can grow after the snapshot.
+
+`Restore` checks the snapshot before flushing the target:
+
+1. Check the file list for unique paths, positive lengths, data for every log and a data file for every hint. The legacy single-log layout is also accepted. Reject a zero snapshot index or one below the applied index.
+2. Check the list against the files on disk. Listed files must be regular files of the listed length, except that the last `.data` file of each log may be longer if it has no hint. Reject unlisted data, hints or `SYSTEM`.
+3. Copy just the listed prefixes into `<raft-dir>/restore`. Open it with `DeferExpiry` and `VerifyData`: scan the data and check record CRCs even when hints exist, without repairing a torn tail. The temporary database's durable index must equal the snapshot index.
+
+Bitcask treats `SYSTEM` as opaque bytes. `cmd/casketdb` supplies `server.ValidateSystem` through `Options.ValidateSystem` on open, including the temporary database. It checks persisted ACL rules and restores the function dump in an isolated engine before `db.Flush`. The `WatchSystem` callback publishes the replacement on the target when `CopyTo` succeeds in writing `SYSTEM`.
+
+Installation takes the `install` write lock and sets `incomplete` before `db.Flush`. `CopyTo` applies batches of up to 1024 operations, including member operations, then replaces `SYSTEM`. The state machine marks the snapshot index, syncs, updates its applied index and clears `incomplete` only on success.
+
+After the read barrier, `Node.View` takes `install` with `TryRLock` for the duration of `db.View`. If it cannot get the lock or `incomplete` is set, it returns `ErrRestoring`, which the server reports as `TRYAGAIN Snapshot installation in progress, retry.` Preflight runs outside this lock.
 
 ### Index marks
 
@@ -96,7 +123,7 @@ A batch in one log is a run of records where every record except the last has th
 
 A large collection keeps each member in a record of its own, with flag 128. Its key is the collection key's length (uvarint), the collection key, an 8-byte generation and the member; its value is the member's value. The type byte of the collection key's own record then has its high bit set, and that record's value starts with the same generation. Members whose generation differs from their key's current record are left over from an earlier collection under the key: the loader skips them and merge drops them. See [ADR 11](adr/0011-collection-members.md). See [ADR 10](adr/0010-value-types.md). Bit 0x40 of the type byte marks a collection whose members are also kept in order of their values, in a skiplist in memory; the loader reads their values to build it. See [ADR 12](adr/0012-ordered-members.md).
 
-A record in a `.hint` file is crc (4) + expireAt (8) + offset (8) + keyLen (4) + valueLen (4) + key; the high bit of keyLen marks a collection member. Hint files let the loader build the key index without reading values; only merge writes them.
+A record in a `.hint` file is crc (4) + expireAt (8) + offset (8) + keyLen (4) + valueLen (4) + key; the high bit of keyLen marks a collection member. Hint files let the loader build the key index without reading values; only merge writes them. A hint must cover its data file contiguously. Each key, including the owner of a member record, must hash to the log being loaded so that parallel loaders never update the same shard.
 
 `META` is a text file: the line `casketdb-meta 2` and the line `logs N`. Version 2 allows typed records. A directory with `casketdb-meta 1`, or `bitkv-meta 1` from BitKV, opens as is and its `META` is rewritten as version 2, so older versions refuse it from then on. A directory without `META` but with `.data` files in its root is a legacy single-log database and opens as is.
 

@@ -104,7 +104,7 @@ func mmapFile(f *os.File, size int64) ([]byte, error) {
 		return nil, err
 	}
 	addr, err := syscall.MapViewOfFile(h, syscall.FILE_MAP_READ, 0, 0, uintptr(size))
-	syscall.CloseHandle(h)
+	_ = syscall.CloseHandle(h)
 	if err != nil {
 		return nil, err
 	}

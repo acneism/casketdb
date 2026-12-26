@@ -1,6 +1,6 @@
 # 5. Raft, replicating the effects of commands
 
-Status: accepted, 2026-09-26. The library changed from hashicorp/raft to github.com/acneism/raft on 2026-09-27.
+Status: accepted, 2026-09-26. The library changed from hashicorp/raft to github.com/acneism/raft on 2026-09-27. [ADR 14](0014-replicated-expiry.md) replaces the rule for physical expiry only.
 
 ## Context
 

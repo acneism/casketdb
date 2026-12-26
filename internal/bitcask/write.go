@@ -84,6 +84,9 @@ func (db *DB) fsync(f *os.File) error {
 }
 
 func (db *DB) Sync() error {
+	if err := db.stateErr(); err != nil {
+		return err
+	}
 	if err := db.reserveMarks(); err != nil {
 		return err
 	}
