@@ -1,6 +1,6 @@
 # Build the static binary on the host platform and cross-compile for the
 # target one, so that a multi-platform build needs no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 
 WORKDIR /src
 

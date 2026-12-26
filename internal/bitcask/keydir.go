@@ -261,12 +261,6 @@ func (s *shard) relocate(key string, oldFile uint32, oldOffset int64, newFile ui
 	}
 }
 
-func (s *shard) removeAt(key string, fileID uint32, offset int64) {
-	if _, ok := s.at(key, fileID, offset); ok {
-		s.remove(key)
-	}
-}
-
 func (s *shard) addOverlay(key string, o overlayEntry) {
 	s.ovMu.Lock()
 	s.overlay[key] = o

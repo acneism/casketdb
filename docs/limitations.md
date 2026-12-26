@@ -1,6 +1,6 @@
 # Limitations and roadmap
 
-CasketDB is early software. This page lists what it does not do yet, and how each limitation could be lifted. Nothing here is scheduled; it is a map, not a promise.
+CasketDB is a [release candidate](release.md). This page lists what it does not do yet, and how each limitation could be lifted. Nothing here is scheduled; it is a map, not a promise.
 
 ## Out of scope for v1
 
@@ -33,7 +33,8 @@ These are deliberate choices, not missing features:
 | No online backup | A backup command built on the hard-link snapshots |
 | A node keeps its latest snapshot, which holds hard links, so disk space of files deleted by merge is freed only when a newer snapshot replaces it | Drop a snapshot once no follower needs it, which the Raft library does not do yet |
 | Clients find the leader themselves, from `INFO replication` or a `READONLY` reply | Proxy writes to the leader, or reply with its address |
-| Each node expires keys by its own clock | NTP; if needed, expiry as Raft entries from the leader |
+| Replicated expiry deletes follow the leader, but [visibility](replication.md#expiry) follows each node's clock. Cleanup needs a quorum, and clustered DBSIZE scans shards containing TTLs | Keep clocks synchronized; budget memory for delayed cleanup |
+| A [Raft proposal](replication.md#writes-on-the-leader) cannot exceed 63 MiB, including keys and encoding overhead | Split independent writes into smaller batches; a single larger atomic change requires a different transport or entry format |
 | An existing single-node database cannot join a cluster | Import through a snapshot when the cluster starts |
 | Restoring a snapshot on a follower goes through a temporary database: about twice the key index in memory and a full rewrite of the data | Swap data files and rebuild the index in place |
-| No production track record. The fault-injection tests cover crashes, partitions, leadership transfers and membership changes, but not clock skew or disk faults | Real deployments; clock and disk faults in the fault-injection tests |
+| No production track record. The process-level tests cover crashes, partitions, leadership transfers and membership changes, but not clock skew or disk faults | Rehearse recovery on the target storage; add clock and disk faults to the process-level tests |

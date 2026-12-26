@@ -1,6 +1,6 @@
 module github.com/acneism/casketdb
 
-go 1.26.1
+go 1.27.5
 
 require (
 	github.com/acneism/lua v0.1.1

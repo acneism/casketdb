@@ -15,8 +15,16 @@ func (db *DB) loadSystem() error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if validate := db.opts.ValidateSystem; validate != nil {
+		if err := validate(b); err != nil {
+			return err
+		}
+	}
 	db.system = b
-	return err
+	return nil
 }
 
 func (db *DB) System() []byte {

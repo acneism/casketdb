@@ -56,7 +56,7 @@ func cmdWatch(s *Server, c *client, args [][]byte) reply {
 		return errorReply("ERR WATCH inside MULTI is not allowed")
 	}
 	keys := allArgs.extract(args, nil)
-	err := s.db.View(bitcask.Keys(keys...), func(tx *bitcask.Tx) error {
+	err := s.view(bitcask.Keys(keys...), func(tx *bitcask.Tx) error {
 		if c.watched == nil {
 			c.watched = make(map[string]bitcask.Version)
 		}

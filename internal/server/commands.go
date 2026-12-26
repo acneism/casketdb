@@ -48,7 +48,7 @@ type keySpec struct {
 	first, last, step int
 	numkeys           int
 	storeFrom         int
-	streams           bool
+	streams, grouped  bool
 }
 
 var (
@@ -79,12 +79,13 @@ func (k keySpec) extract(args [][]byte, dst []string) []string {
 			i++
 		}
 	}
-	for i := 1; k.streams && i < len(args); i++ {
-		if upper(args[i]) == "STREAMS" {
-			for _, key := range args[i+1 : i+1+(len(args)-i-1)/2] {
-				dst = append(dst, string(key))
-			}
-			break
+	if k.streams {
+		r, bad := parseRead(args, k.grouped)
+		if bad != nil {
+			return dst
+		}
+		for _, key := range r.keys {
+			dst = append(dst, string(key))
 		}
 	}
 	return dst

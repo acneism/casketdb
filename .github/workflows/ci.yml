@@ -21,8 +21,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: go mod tidy
-        run: go mod tidy -diff
+      - name: Verify module files
+        run: |
+          go mod tidy -diff
+          go mod verify
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14
@@ -42,6 +44,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
+      - run: go build ./...
       - if: matrix.os == 'macos-latest'
         run: go test -timeout 15m ./...
       - if: matrix.os == 'windows-latest'
@@ -87,6 +90,78 @@ jobs:
       - run: go test -run '^TestDifferential$' -count=1 -v ./internal/server
         env:
           CASKETDB_REDIS_ADDR: localhost:6379
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t casketdb:ci .
+      - name: Recreate the TLS server on the same volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull redis:7.2
+          version=$(awk -F'"' '/^[[:space:]]*Version[[:space:]]*=/ {print $2}' internal/server/server.go)
+          test -n "$version"
+          work=$(mktemp -d)
+          volume=$(docker volume create)
+          id=
+          cleanup() {
+            if [[ -n "$id" ]]; then
+              docker logs "$id" || true
+              docker rm -f "$id"
+            fi
+            docker volume rm "$volume"
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          mkdir "$work/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+            -keyout "$work/tls/server.key" -out "$work/tls/server.crt"
+          chmod 644 "$work/tls/server.key"
+          start() {
+            id=$(docker run -d -v "$volume:/data" -v "$work/tls:/tls:ro" \
+              -e CASKETDB_REQUIREPASS -p 127.0.0.1::9121 casketdb:ci \
+              -addr= -tls-addr 0.0.0.0:6379 -tls-cert /tls/server.crt -tls-key /tls/server.key \
+              -metrics-addr 0.0.0.0:9121)
+            docker inspect -f '{{.Config.User}}' "$id" | grep -Ex '(65532|nonroot)(:.*)?'
+            local address
+            address=$(docker port "$id" 9121/tcp)
+            curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 5 "http://$address/metrics" \
+              | grep -Fx "casketdb_build_info{version=\"$version\"} 1"
+          }
+          cli() {
+            docker run --rm --network "container:$id" -e REDISCLI_AUTH \
+              -v "$work/tls/server.crt:/ca.crt:ro" redis:7.2 redis-cli --tls --cacert /ca.crt --raw "$@"
+          }
+          CASKETDB_REQUIREPASS=$(openssl rand -hex 24)
+          export CASKETDB_REQUIREPASS
+          reader=$(openssl rand -hex 24)
+          start
+          for file in casketdb/LICENSE casketdb/NOTICE github.com/acneism/{lua,lua-libm,raft}/LICENSE; do
+            docker cp "$id:/licenses/$file" "$work/notice"
+            test -s "$work/notice"
+            rm -f "$work/notice"
+          done
+          cli GET ci:key | grep '^NOAUTH'
+          export REDISCLI_AUTH="$CASKETDB_REQUIREPASS"
+          cli SET ci:key saved EX 600 | grep -Fx OK
+          cli ACL SETUSER reader on ">$reader" '~ci:*' +get | grep -Fx OK
+          cli FUNCTION LOAD $'#!lua name=smoke\nredis.register_function("fetch", function(keys) return redis.call("GET", keys[1]) end)' | grep -Fx smoke
+          cli SAVE | grep -Fx OK
+          docker stop "$id"
+          docker wait "$id" | grep -Fx 0
+          docker rm "$id"
+          unset CASKETDB_REQUIREPASS
+          start
+          (unset REDISCLI_AUTH; cli GET ci:key) | grep '^NOAUTH'
+          cli INFO server | tr -d '\r' | grep -Fx "casketdb_version:$version"
+          cli FCALL fetch 1 ci:key | grep -Fx saved
+          cli TTL ci:key | grep -Ex '[1-9][0-9]*'
+          REDISCLI_AUTH="$reader" cli --user reader GET ci:key | grep -Fx saved
+          REDISCLI_AUTH="$reader" cli --user reader SET ci:key denied | grep '^NOPERM'
 
   fuzz:
     runs-on: ubuntu-latest

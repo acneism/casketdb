@@ -50,6 +50,29 @@ func TestHLLEncodings(t *testing.T) {
 	}
 }
 
+func TestHyperLogLogRejectsExtraRegisters(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(int64(1), "PFADD", "src", "a")
+	c.expect(int64(1), "PFADD", "dst", "b")
+	c.expect(int64(1), "PEXPIRE", "dst", "60000")
+	c.do("APPEND", "src", "\x80")
+	src, dst := c.do("GET", "src"), c.do("GET", "dst")
+	bad := errReply(errBadHLL)
+	c.expect(status("OK"), "MULTI")
+	c.expect(status("QUEUED"), "PFCOUNT", "src")
+	c.expect(status("QUEUED"), "PFMERGE", "dst", "src")
+	c.expect(status("QUEUED"), "PFADD", "src", "b")
+	c.expect(status("QUEUED"), "GET", "dst")
+	c.expect(status("QUEUED"), "PTTL", "dst")
+	c.expect([]any{bad, bad, bad, dst, int64(60000)}, "EXEC")
+	c.expect(src, "GET", "src")
+	c.expect(dst, "GET", "dst")
+	c.expect(status("OK"), "SET", "cached", string(newHLL())+"\x80")
+	c.expect(bad, "PFCOUNT", "cached")
+}
+
 func TestHyperLogLog(t *testing.T) {
 	srv, db, addr := startServer(t, t.TempDir())
 	defer stopServer(t, srv, db)

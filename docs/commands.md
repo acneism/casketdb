@@ -17,7 +17,7 @@ CasketDB implements the commands of Redis 7 listed below over RESP2 and RESP3. S
 | Streams | XADD, XRANGE, XREVRANGE, XLEN, XDEL, XTRIM, XREAD, XSETID, XGROUP, XREADGROUP, XACK, XPENDING, XCLAIM, XAUTOCLAIM, XINFO | See [streams](#streams) |
 | Pub/Sub | SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, SSUBSCRIBE, SUNSUBSCRIBE, PUBLISH, SPUBLISH, PUBSUB | See [pub/sub](#pubsub) |
 | Keys | DEL, UNLINK, EXISTS, TYPE, RENAME, RENAMENX, COPY, OBJECT, KEYS, SCAN, DBSIZE | Glob patterns `*`, `?`, `[a-z]`, `[^x]`, `\`. SCAN accepts MATCH, COUNT, TYPE. COPY accepts REPLACE and `DB 0`. OBJECT supports ENCODING only, see [data types](#data-types) |
-| Expiry | EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, TTL, PTTL, PERSIST | NX, XX, GT, LT. A time in the past deletes the key. TTL returns −2 for a missing key and −1 for a key without expiry |
+| Expiry | EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, TTL, PTTL, PERSIST | NX, XX, GT, LT. A time in the past deletes the key. TTL and PTTL return remaining seconds and milliseconds respectively, −2 for a missing key and −1 for a key without expiry. EXPIRETIME and PEXPIRETIME are not supported |
 | Transactions | MULTI, EXEC, DISCARD, WATCH, UNWATCH | See [transactions](#transactions) |
 | Scripting | EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT, FCALL, FCALL_RO, FUNCTION | SCRIPT supports LOAD, EXISTS, FLUSH and KILL; FUNCTION supports LOAD, DELETE, FLUSH, LIST, STATS, DUMP, RESTORE and KILL. See [scripts and functions](#scripts-and-functions) |
 | Connection | PING, ECHO, QUIT, AUTH, SELECT, HELLO, CLIENT | CLIENT supports ID, GETNAME, SETNAME, SETINFO, TRACKING, TRACKINGINFO, GETREDIR and CACHING |
@@ -77,6 +77,7 @@ A HyperLogLog is a string in the format of Redis: the `HYLL` header, the sparse 
 Differences from Redis:
 
 - PFCOUNT does not store the cardinality it computes in the value, so it stays a read command and also runs on followers. A value written by PFADD or PFMERGE always has an invalid cached cardinality, and PFCOUNT computes it each time.
+- PFADD, PFCOUNT and PFMERGE reject malformed sparse encodings, including truncated runs and runs that do not cover exactly 16,384 registers, without updating the key.
 - `hll-sparse-max-bytes` is fixed at 3,000, the default of Redis. PFDEBUG and PFSELFTEST are missing.
 
 ### Geo
@@ -124,7 +125,7 @@ In a cluster only the leader serves these commands; followers answer `READONLY`.
 
 INCR, DECR, INCRBY and DECRBY accept a strict 64-bit integer: no leading `+`, no leading zeros. Overflow returns an error, as in Redis.
 
-INCRBYFLOAT computes with 64-bit floating point and stores the shortest decimal form of the result. Redis computes with `long double`, so the last digits of a result can differ: `0.1` plus `0.2` is `0.30000000000000004` here and `0.3` in Redis.
+Floating-point arguments such as increments, scores and range bounds do not accept `_` as a digit separator. INCRBYFLOAT computes with 64-bit floating point and stores the shortest decimal form of the result. Redis computes with `long double`, so the last digits of a result can differ: `0.1` plus `0.2` is `0.30000000000000004` here and `0.3` in Redis.
 
 APPEND, SETRANGE and LCS limit a string, or the memory LCS needs, to 512 MB, the default `proto-max-bulk-len` of Redis, whatever `-proto-max-bulk-len` is set to.
 
@@ -150,7 +151,7 @@ Scripts run on [github.com/acneism/lua](https://github.com/acneism/lua), a Lua 5
 - The transaction locks the shards of the keys the script declares with `numkeys`. The first command on a key of another shard, or KEYS, SCAN or DBSIZE, stops the script before anything is written. The script then runs again from the start with every shard locked, and every other command waits for it. Declare every key a script touches to keep it parallel with other clients.
 - PUBLISH and SPUBLISH from a script reach subscribers after the script's changes are committed. Their reply counts this node's subscribers at the time of the call.
 - EVAL_RO, EVALSHA_RO and FCALL_RO run on followers. EVAL, EVALSHA and FCALL answer `READONLY` there, even for a script without writes.
-- FUNCTION LOAD, DELETE, FLUSH and RESTORE store the libraries in `SYSTEM` with the users. They survive restarts and FLUSHDB. In a cluster they run on the leader, a follower answers `READONLY`, and every node applies them in log order.
+- FUNCTION LOAD, DELETE, FLUSH and RESTORE prepare the change in a separate Lua engine. They publish it when the new `SYSTEM` is applied. A failed save leaves the live libraries unchanged, and changing a user does not reload unchanged libraries. The libraries survive restarts and FLUSHDB. In a cluster they run on the leader, a follower answers `READONLY`, and every node applies them in log order.
 - The cache of EVAL and SCRIPT LOAD belongs to each node and is empty after a restart, as in Redis. Clients that fall back to EVAL on `NOSCRIPT` handle that.
 - SCRIPT KILL and FUNCTION KILL stop a script that has not written yet; one that has written runs to the end (`UNKILLABLE`).
 
@@ -182,7 +183,7 @@ Differences from Redis:
 
 Users work as in Redis 6 and later. `default` always exists; `CONFIG SET requirepass` sets its password, and so does `-requirepass` until the first change to users is stored. Passwords are stored as SHA-256 hashes.
 
-Users are kept in the file `SYSTEM` in the data directory and survive restarts; once it exists, `-requirepass` is ignored at start, with a warning. In a cluster a change to users is a Raft entry: run it on the leader, a follower answers `READONLY`, and every node applies it and includes it in snapshots. FLUSHDB does not touch users.
+Users are kept in `SYSTEM` in the data directory and survive restarts. A stored user list overrides `-requirepass` at start, with a warning. A file holding only function libraries does not. Invalid stored state [prevents startup](persistence.md#crash-recovery). In a cluster a change to users is a Raft entry: run it on the leader, a follower answers `READONLY`, and every node applies it and includes it in snapshots. FLUSHDB does not touch users.
 
 `ACL SETUSER` understands `on`, `off`, `>password`, `<password`, `#hash`, `!hash`, `nopass`, `resetpass`, `~pattern`, `allkeys`, `resetkeys`, `+command`, `-command`, `+@category`, `-@category`, `allcommands`, `nocommands` and `reset`. A new user starts `off`, without passwords, keys or commands. The categories are `keyspace`, `read`, `write`, `string`, `bitmap`, `hash`, `set`, `list`, `sortedset`, `blocking`, `hyperloglog`, `geo`, `stream`, `pubsub`, `scripting`, `fast`, `slow`, `admin`, `dangerous`, `connection` and `transaction`, assigned as in Redis; `RAFT` is `@admin` and `@dangerous`. A denied command answers `NOPERM`, and inside MULTI it aborts EXEC. Inside a script it fails with `ERR ACL failure in script`, and `ACL LOG` records it with the context `lua`, as in Redis. `ACL LOG [count|RESET]` lists the latest denials of commands, keys and logins on this node, newest first, up to 128; a repeat within a minute adds to the count of its entry.
 
@@ -198,7 +199,7 @@ Differences from Redis:
 
 - `SAVE` forces an fsync of all logs. There is no RDB file.
 - `BGREWRITEAOF` starts a merge (compaction) of all logs.
-- `CONFIG GET` answers `appendonly`, `appendfsync`, `save`, `databases`, `proto-max-bulk-len` and `requirepass`.
+- `CONFIG GET` answers `appendonly`, `appendfsync`, `save`, `databases`, `proto-max-bulk-len` and `requirepass`. `requirepass` returns a password only if this node knows it in plain text and it is the sole password of `default`. It returns an empty string for a password loaded only as a hash. This does not mean authentication is disabled.
 - `CONFIG SET` changes `requirepass`, `appendfsync` and `proto-max-bulk-len`, several at once and all or none. `requirepass` is the password of the `default` user: it is stored and, in a cluster, replicated like other changes to users. `appendfsync` and `proto-max-bulk-len` change only the node it runs on, as in Redis, until restart; there is no config file for `CONFIG REWRITE` to write, so keep them in [flags or `CASKETDB_` variables](configuration.md). A new password does not log out open connections, and a new `proto-max-bulk-len` applies to new connections.
 - `COMMAND` returns an empty list and `COMMAND COUNT` the number of commands. Both exist so that `redis-cli` and `redis-benchmark` start.
 - `FLUSHDB` and `FLUSHALL` do the same thing.
@@ -206,13 +207,13 @@ Differences from Redis:
 
 ### Expiry
 
-Expiry is exact to the millisecond. Keys expire lazily on access and actively in the background: every 100 ms a cursor walks the shards, and a full pass takes at most about 6.4 s. In a cluster each node expires keys by its own clock, see [replication](replication.md#expiry).
+A key reads as missing when the local clock reaches its millisecond deadline. The background cycle checks for expired keys every 100 ms, in batches. Without Raft, DBSIZE may still count a key until the cycle or a merge removes it. In a cluster DBSIZE excludes expired keys, but only the leader proposes physical deletes. A tracking invalidation follows removal, not necessarily the deadline. See [replicated expiry](replication.md#expiry).
 
 ### Cluster mode
 
 In a cluster only the leader accepts writes. Followers answer `-READONLY You can't write against a read only replica.`, as a Redis replica does. There is no Redis Cluster protocol (`CLUSTER`, `MOVED`, `ASK`): every node holds all keys.
 
-With consistent reads turned on, a read that no leader could confirm returns `-TRYAGAIN No leader confirmed the read, retry.` The read had no effect, so retrying is safe. See [consistent reads](replication.md#consistent-reads).
+With consistent reads turned on, a read that no leader could confirm returns `-TRYAGAIN No leader confirmed the read, retry.` A read during [snapshot installation](replication.md#snapshots) can also return `-TRYAGAIN Snapshot installation in progress, retry.` Retry the read, or restart the transaction if EXEC returned the error. See [consistent reads](replication.md#consistent-reads).
 
 ### Cluster administration
 
@@ -235,6 +236,7 @@ On a node that is not the leader, the commands answer `ERR this node is not the 
 | Limit | Value |
 | --- | --- |
 | Bulk string (key or value) | `-proto-max-bulk-len`, 512 MB by default |
+| [Encoded Raft proposal](replication.md#writes-on-the-leader) | 63 MiB including overhead, for all changes in the batch combined; also applies to `SYSTEM` and published messages |
 | Arguments per command | 1,048,576 |
 | Inline command line | 64 KB |
 | Command from a client that has not authenticated | 10 arguments of up to 16 KB, as in Redis; more closes the connection with `ERR Protocol error: unauthenticated …` |

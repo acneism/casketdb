@@ -5,9 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -42,6 +45,9 @@ type bitcaskFSM struct {
 	first   atomic.Uint64
 	publish atomic.Pointer[func(channel, message []byte, shard bool) int]
 	waiters sync.Map
+
+	install    sync.RWMutex
+	incomplete bool
 }
 
 func newBitcaskFSM(db *bitcask.DB, dir string) (*bitcaskFSM, error) {
@@ -173,6 +179,12 @@ func (f *bitcaskFSM) Restore(src node.SnapshotSource) error {
 	if err != nil {
 		return err
 	}
+	if src.Meta.Index == 0 || src.Meta.Index < f.applied.Load() {
+		return errSnapshot
+	}
+	if err := checkSnapshotFiles(src.Dir, files); err != nil {
+		return err
+	}
 	tmp := filepath.Join(f.dir, restoreDir)
 	if err := os.RemoveAll(tmp); err != nil {
 		return err
@@ -183,17 +195,24 @@ func (f *bitcaskFSM) Restore(src node.SnapshotSource) error {
 			return err
 		}
 	}
-	opts := bitcask.DefaultOptions()
+	opts := f.db.Options()
 	opts.Logs = logs
 	opts.Sync = bitcask.SyncNo
 	opts.MergeInterval = 0
 	opts.ExpireInterval = 0
-	opts.Now = f.db.Options().Now
+	opts.VerifyData = true
+	opts.DeferExpiry = true
 	from, err := bitcask.Open(tmp, opts)
 	if err != nil {
 		return err
 	}
 	defer from.Close()
+	if from.DurableIndex() != src.Meta.Index {
+		return errSnapshot
+	}
+	f.install.Lock()
+	defer f.install.Unlock()
+	f.incomplete = true
 	if err := f.db.Flush(); err != nil {
 		return err
 	}
@@ -206,7 +225,52 @@ func (f *bitcaskFSM) Restore(src node.SnapshotSource) error {
 		return err
 	}
 	f.applied.Store(src.Meta.Index)
+	f.incomplete = false
 	return nil
+}
+
+func checkSnapshotFiles(dir string, files []bitcask.SnapshotFile) error {
+	listed := make(map[string]int64, len(files))
+	last := make(map[string]string)
+	for _, file := range files {
+		listed[file.Path] = file.Size
+		if strings.HasSuffix(file.Path, ".data") {
+			group := path.Dir(file.Path)
+			prev := last[group]
+			if len(file.Path) > len(prev) || len(file.Path) == len(prev) && file.Path > prev {
+				last[group] = file.Path
+			}
+		}
+	}
+	active := make(map[string]bool, len(last))
+	for _, data := range last {
+		active[data] = listed[strings.TrimSuffix(data, ".data")+".hint"] == 0
+	}
+	err := fs.WalkDir(os.DirFS(dir), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		size, ok := listed[path]
+		if !ok {
+			if path == "SYSTEM" || strings.HasSuffix(path, ".data") || strings.HasSuffix(path, ".hint") {
+				return errSnapshot
+			}
+			return nil
+		}
+		st, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() || st.Size() < size || st.Size() > size && !active[path] {
+			return errSnapshot
+		}
+		delete(listed, path)
+		return nil
+	})
+	if err == nil && len(listed) != 0 {
+		return errSnapshot
+	}
+	return err
 }
 
 func encodeEntry(kind byte, ops []bitcask.Op) []byte {
@@ -342,6 +406,9 @@ func readFileList(r *bytes.Reader) (int, []bitcask.SnapshotFile, error) {
 			return 0, nil, errSnapshot
 		}
 		files = append(files, bitcask.SnapshotFile{Path: string(path), Size: int64(size)})
+	}
+	if r.Len() != 0 || !bitcask.ValidSnapshot(int(logs), files) {
+		return 0, nil, errSnapshot
 	}
 	return int(logs), files, nil
 }

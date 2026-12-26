@@ -15,7 +15,7 @@ Include the version or commit, the flags the server ran with, steps to reproduce
 Deploy CasketDB with these properties in mind. The [threat model](docs/threat-model.md) lists the attackers they stop and what stays out of scope.
 
 - **TLS for clients.** `-tls-addr` serves clients over TLS 1.2 or 1.3; with `-tls-ca`, every client must also present a certificate signed by that CA. Connections to `-addr` are plain text, password included, so on an untrusted network turn it off with `-addr ""` or keep it on loopback. See [TLS for clients](docs/configuration.md#tls-for-clients).
-- **Users and permissions.** `-requirepass` sets the password of the `default` user, which may run every command. `ACL SETUSER` creates users limited to command categories, commands and key patterns, with passwords stored as SHA-256 hashes; see [access control](docs/commands.md#access-control). Users are stored in the data directory, in the file `SYSTEM`, and replicated to every node of a cluster. Whoever may run `CONFIG` can change the `default` password and the sync policy; paths, addresses and TLS files cannot be changed at runtime.
+- **Users and permissions.** `-requirepass` sets the initial password of the `default` user, which may run every command until restricted. Stored users take precedence. A malformed `SYSTEM` file stops startup; restore it from a trusted backup. `ACL SETUSER` creates users limited to command categories, commands and key patterns, with passwords stored as SHA-256 hashes; see [access control](docs/commands.md#access-control). Users are stored in the data directory, in the file `SYSTEM`, and replicated to every node of a cluster. Whoever may run `CONFIG` may read a locally configured password and change the `default` password and the sync policy; paths, addresses and TLS files cannot be changed at runtime.
 - **Loopback and protected mode by default.** The server listens on `127.0.0.1:6379` unless `-addr` says otherwise. Wherever it listens, while the `default` user has no password, protected mode refuses clients from other hosts with `DENIED`, as in Redis; `-protected-mode=false` turns it off. See [protected mode](docs/configuration.md#protected-mode).
 - **Password guessing and overload.** After 10 failed `AUTH` attempts from one address, or one IPv6 /64 network, within a second, the server refuses the rest of that second's attempts from it without checking them. Many addresses together can still test many passwords, so use a long random one. `-maxclients` (10,000 by default) caps open connections and `-timeout` closes idle ones; see [client limits](docs/configuration.md#client-limits).
 - **Audit records.** Logins, failed logins, changes to users and configuration, FLUSHDB and the RAFT commands that change the cluster are logged with `component=audit`, the user and the client's address. Passwords and password hashes never reach the log. See [audit records](docs/monitoring.md#audit-records).
@@ -32,7 +32,7 @@ CasketDB does not encrypt what it writes. Keys and values are stored as written 
 
 - the data files under `-dir`, including values that were deleted or overwritten and not yet merged away; hint files hold keys;
 - the Raft log and snapshots under `-raft-dir`, on cluster nodes;
-- `SYSTEM` in `-dir`, which holds the users and their password hashes;
+- `SYSTEM` in `-dir`, which can hold users, password hashes and function libraries;
 - every backup or copy of these directories.
 
 Keep them on an encrypted volume. `-raft-dir` is inside `-dir` by default; if you move it, encrypt its volume too.

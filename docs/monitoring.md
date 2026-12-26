@@ -27,9 +27,9 @@ The endpoint has no authentication. Bind it to a loopback or private address, or
 | `casketdb_rejected_connections_total` | counter | Client connections refused by `-maxclients` or protected mode |
 | `casketdb_commands_processed_total` | counter | Commands run since start |
 | `casketdb_command_duration_seconds` | histogram | Time to run a command inside the server, from parsing to the reply, without the network. A pipelined batch of writes counts each of its commands with the batch's time. EXEC counts once |
-| `casketdb_keys` | gauge | Keys in the database |
-| `casketdb_keys_with_ttl` | gauge | Keys with an expiry |
-| `casketdb_expired_keys_total` | counter | Keys removed by expiry |
+| `casketdb_keys` | gauge | Indexed keys, including expired keys awaiting removal |
+| `casketdb_keys_with_ttl` | gauge | Indexed keys with an expiry |
+| `casketdb_expired_keys_total` | counter | Keys removed by expiry; in a cluster, deletes applied after the local deadline, so counts may differ between nodes |
 | `casketdb_bitcask_logs` | gauge | Parallel logs |
 | `casketdb_bitcask_data_files` | gauge | Data files in all logs |
 | `casketdb_bitcask_total_bytes` | gauge | Size of the data files |

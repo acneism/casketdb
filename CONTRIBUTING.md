@@ -15,7 +15,7 @@ Report security problems privately, as described in [SECURITY.md](SECURITY.md), 
 
 ## Development setup
 
-You need Go 1.26.1 or newer. Nothing else: no cgo and no code generation.
+You need Go 1.27.5 or newer. A normal build needs neither cgo nor code generation.
 
 ```bash
 git clone https://github.com/acneism/casketdb
@@ -83,10 +83,11 @@ wsl ./fault.test -test.run TestFaults -test.timeout 30m -fault.duration=5m -faul
 
 [GitHub Actions](.github/workflows/ci.yml) runs on every push to `main` and every pull request:
 
-- `go mod tidy -diff`, [golangci-lint](#linters) and govulncheck;
-- `go vet` and `go test` on Linux, Windows and macOS; on Linux with coverage, listed in the run's summary. Coverage of `internal/bitcask`, `internal/replica` and `internal/server` below 80% fails the run;
+- `go mod tidy -diff`, `go mod verify`, [golangci-lint](#linters) and govulncheck;
+- `go vet`, `go build` and `go test` on Linux, Windows and macOS; on Linux with coverage, listed in the run's summary. Coverage of `internal/bitcask`, `internal/replica` and `internal/server` below 80% fails the run;
 - `go test -race` on Linux;
 - the [differential test](#differential-tests) against a `redis:7.2` service container;
+- a Docker build and a TLS smoke test with `redis-cli`. The `container` job checks the non-root user, licenses and version, then starts a second container on the same disposable volume and checks that the TTL, ACLs and function survived;
 - the fuzz tests: one minute of `FuzzReadCommand` (the RESP reader) and 30 seconds each of `FuzzACLRules` (ACL rules stored in `SYSTEM` and loaded back), `FuzzScanner` (records of a data file), `FuzzEntry` (Raft entries) and `FuzzSnapshotInfo` (the file list of a snapshot).
 
 The [nightly workflow](.github/workflows/nightly.yml), which can also be started by hand, runs govulncheck, so a new advisory shows up without a push, `TestFaults` with linearizable reads, `TestFaults` with lease reads and `TestMembershipChanges`, ten minutes each, and every fuzz test for ten minutes. A failed run keeps the node logs, the Porcupine visualization or the failing fuzz input as build artifacts. To fuzz locally, run for example `go test -run '^$' -fuzz '^FuzzEntry$' -fuzztime 5m ./internal/replica`; a failing input lands in the package's `testdata/fuzz` directory and becomes a regression test once committed.
@@ -108,7 +109,7 @@ Fsync time varies a lot between runs. When you compare two builds, alternate the
 - Code is formatted with `gofmt` and passes `go vet` and the [linters](#linters).
 - **No comments in code, tests included.** Names and structure carry the intent. Build constraints such as `//go:build` are not comments and stay.
 - Match the surrounding code: naming, error handling, test helpers.
-- Code outside `internal/replica` uses only the standard library; the fault-injection tests also use Porcupine. Discuss a new dependency in an issue first.
+- Use the standard library by default. `internal/replica` uses `acneism/raft`, `internal/server` uses `acneism/lua` and `acneism/lua-libm`, and fault-injection tests use Porcupine. Discuss a new dependency in an issue first.
 - Everything that knows about Raft stays in `internal/replica`.
 - A command is a handler plus one entry in the table at the top of its file: `keys.go`, `strings.go`, `multi.go`, `raft.go`, or `commands.go` for connection and server commands.
 
@@ -136,7 +137,7 @@ Handle every error. When ignoring one is right, say so with `_ =`. The linter do
 - One logical change per commit.
 - Subject in the imperative mood, about 72 characters at most, no trailing period: `Track the durable Raft index in Bitcask records`. Explain the why in the body when it is not obvious.
 - Open a pull request from a branch. Say what changed and how you tested it: Windows, Linux, `-race`.
-- Update the documentation in [docs/](docs/README.md) and the [changelog](CHANGELOG.md) together with the code.
+- Update the documentation in [docs/](docs/README.md) and the [changelog](CHANGELOG.md) together with the code. Use the [release checklist](docs/release.md) before promoting a candidate.
 
 ## Where to start reading
 

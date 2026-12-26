@@ -9,6 +9,7 @@ Start with the [project README](../README.md) for a quick start.
 - [Persistence and recovery](persistence.md) — fsync policies, crash recovery, merge, backups
 - [Replication](replication.md) — running a Raft cluster, guarantees, failover
 - [Monitoring](monitoring.md) — Prometheus metrics, useful queries, logs
+- [Release criteria and upgrade checklist](release.md) — testing, safe rollout and rollback
 - [Limitations and roadmap](limitations.md) — what CasketDB does not do yet
 - [Threat model](threat-model.md) — what CasketDB protects, from whom, and what is left to the deployment
 

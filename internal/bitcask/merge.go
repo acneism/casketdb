@@ -89,7 +89,7 @@ func (g *logGroup) writeMerge(dir string, inputs []*dataFile, boundary, reserve 
 	res := &mergeResult{}
 	scanned := 0
 	for _, df := range inputs {
-		now := g.db.nowMs()
+		now := g.db.retentionTime()
 		sc := newScanner(df.f, df.size)
 		for {
 			rec, err := sc.next()
@@ -153,6 +153,9 @@ func (g *logGroup) writeMerge(dir string, inputs []*dataFile, boundary, reserve 
 		return nil, err
 	}
 	res.files = w.ids
+	if err := g.sync(); err != nil {
+		return nil, err
+	}
 	if err := writeMarker(dir, boundary); err != nil {
 		return nil, err
 	}
@@ -202,7 +205,9 @@ func (g *logGroup) finishMerge(mergeDir string, boundary uint32, res *mergeResul
 	for _, m := range res.expired {
 		s := g.db.kd.shard(m.key)
 		s.mu.Lock()
-		s.removeAt(m.key, m.oldFile, m.oldOffset)
+		if _, ok := s.at(m.key, m.oldFile, m.oldOffset); ok {
+			g.db.expireKey(s, m.key)
+		}
 		s.mu.Unlock()
 	}
 	var old []uint32

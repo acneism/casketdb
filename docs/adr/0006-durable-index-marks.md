@@ -1,6 +1,6 @@
 # 6. Compacting the Raft log behind the engine's durable index
 
-Status: accepted, 2026-09-27.
+Status: accepted, 2026-09-27. Since v0.14 only fsynced marks count with `appendfsync no`. Since v0.15 the leader takes a new snapshot if the latest predates a learner. See the [changelog](../../CHANGELOG.md).
 
 ## Context
 

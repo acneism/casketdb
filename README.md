@@ -9,11 +9,11 @@
   <a href="https://github.com/acneism/casketdb/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/acneism/casketdb/actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
-CasketDB is a Redis-compatible key-value store written in Go. It keeps values on disk in a Bitcask log, runs commands on all cores, and can replicate through Raft so that a failed node never takes acknowledged writes with it.
+CasketDB is a Redis-compatible key-value store written in Go. It keeps values on disk in a Bitcask log, runs commands on all cores, and can replicate through Raft to tolerate a node failure.
 
 Any Redis client — `redis-cli`, `redis-benchmark`, go-redis, redis-py — works with CasketDB unchanged, within the [supported commands](docs/commands.md).
 
-> **Status: early.** CasketDB is covered by unit, model and fuzz tests and by fault-injection tests that check linearizability under `kill -9`, network partitions and membership changes, but it has not run in production yet. Read [limitations](docs/limitations.md) before relying on it.
+> **Status: 1.0.0-rc.1, not a stable release.** CasketDB has no production track record yet. Check the [release criteria](docs/release.md) and [limitations](docs/limitations.md) before relying on it. Upgrading a cluster from v0.15 requires a [coordinated stop](docs/replication.md#upgrades).
 >
 > The project was called BitKV until 2026-09-28.
 
@@ -30,16 +30,16 @@ Any Redis client — `redis-cli`, `redis-benchmark`, go-redis, redis-py — work
 
 ## Why CasketDB
 
-- **Data larger than RAM.** Values live on disk; memory holds only the key index (about 80–100 bytes plus the key length per key). Restart reads keys from hint files, not the values.
+- **Data larger than RAM.** Values live on disk. Allow memory for the key index (about 80–100 bytes plus the key length per key), collection indexes and active files. Hint files speed up restart after a merge.
 - **All cores.** 1024 lock shards instead of a single command thread, and four parallel logs with group commit.
-- **No lost acknowledged writes in a cluster.** With 3 or 5 nodes, a write is acknowledged only after a majority has it in the Raft log. Redis replication is asynchronous; CasketDB's is not.
+- **Quorum replication.** In a three- or five-voter cluster, writes wait for a majority. By default each node fsyncs the Raft log. Do not disable this if acknowledged writes must survive power loss.
 - **Familiar durability.** `appendfsync always | everysec | no` with Redis semantics. An acknowledged write survives `kill -9` in every mode and a power loss according to the fsync policy.
 - **Lua scripts and functions.** EVAL, EVALSHA and FCALL run atomically on the same Lua 5.1 as Redis 7.2, through [github.com/acneism/lua](https://github.com/acneism/lua), and replicate as their effects.
 - **Small and dependency-light.** One binary. The external dependencies of the server are the Raft library [github.com/acneism/raft](https://github.com/acneism/raft), the Lua interpreter [github.com/acneism/lua](https://github.com/acneism/lua) and its trigonometry [github.com/acneism/lua-libm](https://github.com/acneism/lua-libm); the tests also use [Porcupine](https://github.com/anishathalye/porcupine).
 
 ## Quick start
 
-Build from source (Go 1.26.1 or newer):
+Build from source (Go 1.27.5 or newer):
 
 ```bash
 git clone https://github.com/acneism/casketdb
@@ -95,7 +95,10 @@ User guides:
 - [Configuration](docs/configuration.md)
 - [Persistence and recovery](docs/persistence.md)
 - [Replication](docs/replication.md)
+- [Monitoring](docs/monitoring.md)
+- [Threat model](docs/threat-model.md)
 - [Limitations and roadmap](docs/limitations.md)
+- [Release criteria and upgrade checklist](docs/release.md)
 
 Design and development:
 
@@ -106,11 +109,11 @@ Design and development:
 
 ## Performance
 
-On a 4-core laptop (AMD Ryzen 5 3500U, WSL2), measured with `redis-benchmark` against Redis 7.2 with AOF `everysec`:
+These measurements are for commit `bbe90eb`, not `1.0.0-rc.1`. Tests ran on a 4-core laptop (AMD Ryzen 5 3500U, WSL2). The Redis comparison used `redis-benchmark` and Redis 7.2 with AOF `everysec`.
 
-- Pipelined SET and GET from one client run at 1.2 and 1.1 times Redis's rate. From four clients they run at 1.3 and 1.5 times, because CasketDB uses every core.
-- Commands on one hot list, set, hash or sorted set run at 0.25–0.5 of Redis.
-- A three-node cluster writes 1.6–3.1 times as fast as etcd 3.7 on the same machine and reads 3.7–5.6 times as fast.
+- Pipelined SET and GET from one client ran at 1.2 and 1.1 times Redis's rate. From four clients they ran at 1.3 and 1.5 times.
+- Commands on one hot list, set, hash or sorted set ran at 0.25–0.5 of Redis's rate.
+- A three-node cluster wrote 1.6–3.1 times as fast as etcd 3.7 on the same machine and read 3.7–5.6 times as fast.
 
 See [benchmarks](docs/benchmarks.md) for the method and all numbers.
 

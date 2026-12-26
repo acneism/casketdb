@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -18,6 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/acneism/casketdb/internal/replica"
+	"github.com/acneism/lua/redis"
 )
 
 type category uint32
@@ -245,8 +249,13 @@ func (p *perms) commandRules() []string {
 }
 
 type users struct {
-	mu     sync.RWMutex
-	byName map[string]*user
+	mu      sync.RWMutex
+	byName  map[string]*user
+	applied map[string][]string
+}
+
+type userState struct {
+	Users map[string][]string `json:"users,omitempty"`
 }
 
 type systemState struct {
@@ -254,8 +263,39 @@ type systemState struct {
 	Functions []byte              `json:"functions,omitempty"`
 }
 
-func storedUsers(b []byte) bool {
+func ValidateSystem(b []byte) error {
+	invalid := errors.New("server: invalid SYSTEM file")
+	if !utf8.Valid(b) || !json.Valid(b) {
+		return invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') || !d.More() {
+		return invalid
+	}
 	var st systemState
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return invalid
+		}
+		switch key {
+		case "users":
+			if st.Users != nil || d.Decode(&st.Users) != nil || newUsers("").loadRules(st.Users) != nil {
+				return errors.New("server: invalid users in SYSTEM")
+			}
+		case "functions":
+			if st.Functions != nil || d.Decode(&st.Functions) != nil || len(st.Functions) == 0 || newLuaEngine().FunctionRestore(st.Functions, "FLUSH").Type == redis.ErrorReply {
+				return errors.New("server: invalid functions in SYSTEM")
+			}
+		default:
+			return invalid
+		}
+	}
+	return nil
+}
+
+func storedUsers(b []byte) bool {
+	var st userState
 	return json.Unmarshal(b, &st) == nil && st.Users != nil
 }
 
@@ -282,20 +322,27 @@ func (us *users) rules() map[string][]string {
 }
 
 func (us *users) encode() ([]byte, error) {
-	return json.Marshal(systemState{Users: us.rules()})
+	return json.Marshal(userState{Users: us.rules()})
 }
 
 func (us *users) load(b []byte) error {
-	var st systemState
+	var st userState
 	if err := json.Unmarshal(b, &st); err != nil || st.Users == nil {
 		return err
 	}
-	parsed := make(map[string]*perms, len(st.Users))
-	for name, rules := range st.Users {
+	return us.loadRules(st.Users)
+}
+
+func (us *users) loadRules(stored map[string][]string) error {
+	parsed := make(map[string]*perms, len(stored))
+	for name, rules := range stored {
+		if len(rules) == 0 {
+			return errors.New("server: missing stored ACL rules")
+		}
 		p := newPerms()
 		for _, rule := range rules {
 			if !p.apply(rule) {
-				return fmt.Errorf("server: stored rule %q of user %s", rule, name)
+				return errors.New("server: invalid stored ACL rule")
 			}
 		}
 		parsed[name] = p
@@ -303,8 +350,20 @@ func (us *users) load(b []byte) error {
 	if parsed["default"] == nil {
 		return errors.New("server: the stored users lack default")
 	}
+	us.replace(parsed, stored)
+	return nil
+}
+
+func (us *users) matches(stored map[string][]string) bool {
+	us.mu.RLock()
+	defer us.mu.RUnlock()
+	return (stored == nil) == (us.applied == nil) && maps.EqualFunc(us.applied, stored, slices.Equal[[]string])
+}
+
+func (us *users) replace(parsed map[string]*perms, stored map[string][]string) {
 	us.mu.Lock()
 	defer us.mu.Unlock()
+	us.applied = stored
 	for name, p := range parsed {
 		u := us.byName[name]
 		if u == nil {
@@ -319,10 +378,9 @@ func (us *users) load(b []byte) error {
 			u.perms.Store(&perms{deleted: true, commands: make([]bool, len(commands))})
 		}
 	}
-	return nil
 }
 
-func newUsers(password string) *users {
+func defaultPerms(password string) *perms {
 	p := newPerms()
 	for _, rule := range []string{"on", "allkeys", "allcommands", "nopass"} {
 		p.apply(rule)
@@ -330,8 +388,12 @@ func newUsers(password string) *users {
 	if password != "" {
 		p.apply(">" + password)
 	}
+	return p
+}
+
+func newUsers(password string) *users {
 	u := &user{name: "default"}
-	u.perms.Store(p)
+	u.perms.Store(defaultPerms(password))
 	return &users{byName: map[string]*user{"default": u}}
 }
 
@@ -571,48 +633,76 @@ func (l *aclLog) reset() {
 }
 
 func (s *Server) changeUsers(change func(*users) string) reply {
-	s.aclMu.Lock()
-	defer s.aclMu.Unlock()
-	next := s.users.clone()
-	if msg := change(next); msg != "" {
-		return errorReply(msg)
-	}
-	if err := s.saveSystem(func(st *systemState) { st.Users = next.rules() }); err != nil {
-		return storageError(err)
-	}
-	return okReply
+	return s.changeSystem(func(st *systemState) (reply, bool) {
+		next := s.users.clone()
+		if msg := change(next); msg != "" {
+			return errorReply(msg), false
+		}
+		st.Users = next.rules()
+		return okReply, !s.users.matches(st.Users)
+	})
 }
 
-func (s *Server) saveSystem(change func(*systemState)) error {
+func (s *Server) changeSystem(change func(*systemState) (reply, bool)) reply {
+	s.aclMu.Lock()
+	defer s.aclMu.Unlock()
+	if rep := s.cfg.Replica; rep != nil && rep.Status().State != "Leader" {
+		return storageError(replica.ErrNotLeader)
+	}
 	var st systemState
 	if b := s.db.System(); len(b) > 0 {
 		if err := json.Unmarshal(b, &st); err != nil {
-			return err
+			return storageError(err)
 		}
 	}
-	change(&st)
+	if !s.users.matches(st.Users) {
+		return errorReply("ERR stored users not loaded")
+	}
+	r, save := change(&st)
+	if !save {
+		return r
+	}
 	b, err := json.Marshal(st)
 	if err != nil {
-		return err
+		return storageError(err)
 	}
 	if rep := s.cfg.Replica; rep != nil {
-		return rep.SetSystem(b)
+		err = rep.SetSystem(b)
+	} else {
+		err = s.db.SetSystem(b)
 	}
-	return s.db.SetSystem(b)
+	if err != nil {
+		return storageError(err)
+	}
+	return r
 }
 
 func (s *Server) loadSystem(b []byte) {
 	var st systemState
 	if len(b) > 0 {
 		if err := json.Unmarshal(b, &st); err != nil {
-			s.log.Error("stored system state not loaded", "err", err)
+			if userErr := s.users.load(b); userErr != nil {
+				s.log.Error("stored system state not loaded", "err", userErr)
+			} else {
+				s.log.Error("stored functions not loaded", "err", err)
+			}
 			return
 		}
-		if err := s.users.load(b); err != nil {
+	}
+	usersChanged := !s.users.matches(st.Users)
+	if usersChanged && st.Users != nil {
+		if err := s.users.loadRules(st.Users); err != nil {
 			s.log.Error("stored users not loaded, keeping the current ones", "err", err)
+			return
 		}
 	}
-	s.loadFunctions(st.Functions)
+	if !s.loadFunctions(st.Functions, usersChanged) {
+		return
+	}
+	if usersChanged && st.Users == nil {
+		s.users.replace(map[string]*perms{"default": defaultPerms(s.cfg.RequirePass)}, nil)
+		s.pass.Store(&s.cfg.RequirePass)
+	}
 }
 
 func openToEveryone(cmd command, args [][]byte) bool {

@@ -190,6 +190,36 @@ func newScanner(f io.ReaderAt, size int64) *scanner {
 	return &scanner{r: bufio.NewReaderSize(io.NewSectionReader(f, 0, size), 1<<20), size: size}
 }
 
+func checkTornTail(f io.ReaderAt, offset, size int64) error {
+	start := offset + headerSize
+	if size-start < headerSize {
+		return nil
+	}
+	buf := make([]byte, min(size-start, 64<<10))
+	for start+headerSize <= size {
+		n := min(int64(len(buf)), size-start)
+		if _, err := f.ReadAt(buf[:n], start); err != nil {
+			return err
+		}
+		for i := int64(0); i <= n-headerSize; i++ {
+			h := decodeHeader(buf[i:])
+			remaining := size - start - i
+			if h.flags&flagMore != 0 || int64(h.keyLen)+int64(h.valueLen)+headerSize != remaining {
+				continue
+			}
+			crc := crc32.New(castagnoli)
+			if _, err := io.CopyN(crc, io.NewSectionReader(f, start+i+4, remaining-4), remaining-4); err != nil {
+				return err
+			}
+			if crc.Sum32() == h.crc {
+				return ErrCorrupt
+			}
+		}
+		start += n - headerSize + 1
+	}
+	return nil
+}
+
 func (s *scanner) next() (rawRecord, error) {
 	if s.offset == s.size {
 		return rawRecord{}, io.EOF
@@ -210,6 +240,9 @@ func (s *scanner) next() (rawRecord, error) {
 		return rawRecord{}, err
 	}
 	if crc32.Update(crc32.Checksum(s.hdr[4:], castagnoli), castagnoli, body) != h.crc {
+		if s.offset+total < s.size {
+			return rawRecord{}, ErrCorrupt
+		}
 		return rawRecord{}, errTorn
 	}
 	rec := rawRecord{

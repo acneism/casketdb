@@ -21,15 +21,17 @@ import (
 )
 
 var (
-	ErrNotLeader      = errors.New("replica: not the leader")
-	ErrLeadershipLost = errors.New("replica: write interrupted by a leadership change, it may or may not be applied")
-	ErrNotEmpty       = errors.New("replica: database has data but no raft state, start the node from an empty directory")
-	ErrOldRaftLog     = errors.New("replica: the raft directory was written by hashicorp/raft (CasketDB v0.9 or older), start the node from an empty directory")
-	ErrUnconfirmed    = errors.New("replica: no leader confirmed the read, retry")
-	ErrTransferFailed = errors.New("replica: leadership transfer failed")
-	ErrChangePending  = errors.New("replica: another membership change is in progress, retry")
-	ErrChangeUnknown  = errors.New("replica: the membership change was interrupted and may or may not be applied, check RAFT MEMBERS")
-	ErrRemoved        = node.ErrRemoved
+	ErrNotLeader        = errors.New("replica: not the leader")
+	ErrLeadershipLost   = errors.New("replica: write interrupted by a leadership change, it may or may not be applied")
+	ErrProposalTooLarge = errors.New("replica: proposal too large for the raft transport")
+	ErrRestoring        = errors.New("replica: snapshot installation in progress")
+	ErrNotEmpty         = errors.New("replica: database has data but no raft state, start the node from an empty directory")
+	ErrOldRaftLog       = errors.New("replica: the raft directory was written by hashicorp/raft (CasketDB v0.9 or older), start the node from an empty directory")
+	ErrUnconfirmed      = errors.New("replica: no leader confirmed the read, retry")
+	ErrTransferFailed   = errors.New("replica: leadership transfer failed")
+	ErrChangePending    = errors.New("replica: another membership change is in progress, retry")
+	ErrChangeUnknown    = errors.New("replica: the membership change was interrupted and may or may not be applied, check RAFT MEMBERS")
+	ErrRemoved          = node.ErrRemoved
 )
 
 type ReadMode int
@@ -109,10 +111,12 @@ type Node struct {
 	ready   atomic.Uint64
 	onEvent atomic.Pointer[func()]
 
-	reads    ReadMode
-	election time.Duration
-	logger   *slog.Logger
-	stopped  atomic.Pointer[error]
+	unlock           func() error
+	maxProposalBytes int
+	reads            ReadMode
+	election         time.Duration
+	logger           *slog.Logger
+	stopped          atomic.Pointer[error]
 
 	wg sync.WaitGroup
 }
@@ -130,6 +134,17 @@ func ParsePeers(s string) (map[string]string, error) {
 		peers[id] = addr
 	}
 	return peers, nil
+}
+
+func CheckStandalone(db *bitcask.DB, dir string) error {
+	hasState, err := node.HasState(dir)
+	if err != nil {
+		return err
+	}
+	if hasState || db.DurableIndex() != 0 {
+		return errors.New("replica: database has Raft state, restart with -raft-id, -raft-peers and the matching Raft directory")
+	}
+	return nil
 }
 
 func Open(db *bitcask.DB, cfg Config) (*Node, error) {
@@ -150,11 +165,21 @@ func open(db *bitcask.DB, cfg Config, tune func(*node.Config)) (*Node, error) {
 	if fileExists(filepath.Join(cfg.Dir, "raft.db")) || fileExists(filepath.Join(cfg.Dir, "wal", "wal-meta.db")) {
 		return nil, ErrOldRaftLog
 	}
+	unlock, err := bitcask.LockDir(cfg.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("replica: lock %s: %w", cfg.Dir, err)
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			_ = unlock()
+		}
+	}()
 	hasState, err := node.HasState(cfg.Dir)
 	if err != nil {
 		return nil, err
 	}
-	if !hasState && db.Len() > 0 {
+	if !hasState && (db.Len() > 0 || db.System() != nil || db.DurableIndex() != 0) {
 		return nil, ErrNotEmpty
 	}
 	fsm, err := newBitcaskFSM(db, cfg.Dir)
@@ -199,6 +224,9 @@ func open(db *bitcask.DB, cfg Config, tune func(*node.Config)) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{db: db, id: nc.ID, rn: rn, fsm: fsm, reads: cfg.Reads, election: time.Duration(nc.ElectionTicks) * nc.TickInterval, logger: logger}
+	n.unlock = unlock
+	n.maxProposalBytes = 63 << 20
+	opened = true
 	n.wg.Add(1)
 	go n.watch()
 	return n, nil
@@ -206,11 +234,14 @@ func open(db *bitcask.DB, cfg Config, tune func(*node.Config)) (*Node, error) {
 
 func (n *Node) watch() {
 	defer n.wg.Done()
+	defer n.db.SetExpiryWriter(nil)
 	for e := range n.rn.Events() {
 		n.ready.Store(0)
+		n.db.SetExpiryWriter(nil)
 		n.db.DropProposed()
 		if e.Ready && e.Leader == n.id {
 			n.ready.Store(e.Term)
+			n.db.SetExpiryWriter(n.Update)
 		}
 		if fn := n.onEvent.Load(); fn != nil {
 			(*fn)()
@@ -245,6 +276,9 @@ func (n *Node) Publish(channel, message []byte, shard bool) (int, error) {
 	if term == 0 {
 		return 0, ErrNotLeader
 	}
+	if len(channel)+len(message) > n.maxProposalBytes {
+		return 0, ErrProposalTooLarge
+	}
 	nonce := rand.Uint64()
 	done := make(chan int, 1)
 	n.fsm.waiters.Store(nonce, done)
@@ -265,6 +299,9 @@ func (n *Node) Publish(channel, message []byte, shard bool) (int, error) {
 }
 
 func (n *Node) propose(term uint64, data []byte) (node.Proposal, error) {
+	if len(data) > n.maxProposalBytes {
+		return node.Proposal{}, ErrProposalTooLarge
+	}
 	p, err := n.rn.ProposeIn(term, data)
 	switch {
 	case errors.Is(err, node.ErrNotLeader):
@@ -286,6 +323,13 @@ func (n *Node) Update(scope bitcask.Scope, fn func(tx *bitcask.Tx) error) error 
 		return ErrNotLeader
 	}
 	index, err := n.db.Propose(scope, term, fn, func(ops []bitcask.Op) (uint64, error) {
+		remaining := n.maxProposalBytes - 1
+		for _, op := range ops {
+			remaining -= len(op.Key) + len(op.Member) + len(op.Value) + 4
+			if remaining < 0 {
+				return 0, ErrProposalTooLarge
+			}
+		}
 		p, err := n.propose(term, encodeEntry(kindOps, ops))
 		return p.Index, err
 	})
@@ -302,6 +346,9 @@ func (n *Node) SetSystem(b []byte) error {
 	term := n.ready.Load()
 	if term == 0 {
 		return ErrNotLeader
+	}
+	if len(b) >= n.maxProposalBytes {
+		return ErrProposalTooLarge
 	}
 	p, err := n.propose(term, append([]byte{kindSystem}, b...))
 	if err != nil {
@@ -329,6 +376,20 @@ func (n *Node) wait(p node.Proposal) error {
 		return ErrLeadershipLost
 	}
 	return nil
+}
+
+func (n *Node) View(scope bitcask.Scope, fn func(*bitcask.Tx) error) error {
+	if err := n.ReadBarrier(); err != nil {
+		return err
+	}
+	if !n.fsm.install.TryRLock() {
+		return ErrRestoring
+	}
+	defer n.fsm.install.RUnlock()
+	if n.fsm.incomplete {
+		return ErrRestoring
+	}
+	return n.db.View(scope, fn)
 }
 
 func (n *Node) ReadBarrier() error {
@@ -472,7 +533,7 @@ func membershipError(err error) error {
 func (n *Node) Close() error {
 	err := n.rn.Close()
 	n.wg.Wait()
-	return err
+	return errors.Join(err, n.unlock())
 }
 
 func fileExists(path string) bool {

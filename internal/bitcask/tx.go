@@ -268,6 +268,9 @@ func (db *DB) Apply(ops []Op, upTo uint64) error {
 		keys[i] = op.Key
 	}
 	_, err := db.update(Keys(keys...), func(tx *Tx) error {
+		if db.opts.DeferExpiry {
+			tx.now = db.retentionTime()
+		}
 		for _, op := range ops {
 			switch {
 			case op.IsMember && op.Delete:
@@ -279,16 +282,17 @@ func (db *DB) Apply(ops []Op, upTo uint64) error {
 			default:
 				tx.PutKind(op.Key, op.Kind, op.Value, op.ExpireAt)
 			}
-		}
-		if upTo == 0 {
-			return nil
-		}
-		for _, op := range ops {
+			if upTo == 0 {
+				continue
+			}
 			s := db.kd.shard(op.Key)
 			if !op.IsMember {
 				if p, ok := s.proposed[op.Key]; ok && p.id <= upTo {
 					delete(s.proposed, op.Key)
 				}
+				continue
+			}
+			if len(s.proposedMembers) == 0 {
 				continue
 			}
 			gen, _, err := tx.gen(op.Key)
@@ -306,7 +310,7 @@ func (db *DB) Apply(ops []Op, upTo uint64) error {
 }
 
 func (db *DB) Dump(fn func(op Op) error) error {
-	now := db.nowMs()
+	now := db.retentionTime()
 	for i := range db.kd.shards {
 		s := &db.kd.shards[i]
 		g := db.groupOfShard(i)
@@ -811,23 +815,47 @@ func (tx *Tx) readShard(i int, fn func(s *shard)) {
 	fn(s)
 }
 
+func (tx *Tx) countChange(s *shard, key string, visible bool) int {
+	e, stored := s.m[key]
+	if tx.db.opts.DeferExpiry && e.expired(tx.now) {
+		stored = false
+	}
+	if visible == stored {
+		return 0
+	}
+	if visible {
+		return 1
+	}
+	return -1
+}
+
 func (tx *Tx) Len() int {
 	if !tx.global() {
 		return 0
 	}
 	n := 0
 	for i := range tx.db.kd.shards {
-		tx.readShard(i, func(s *shard) { n += s.count })
+		tx.readShard(i, func(s *shard) {
+			n += s.count
+			if tx.db.opts.DeferExpiry && s.ttl != 0 {
+				for _, e := range s.m {
+					if e.expired(tx.now) {
+						n--
+					}
+				}
+			}
+			if tx.term != 0 {
+				for key, op := range s.proposed {
+					if _, shadowed := tx.pending[key]; !shadowed && op.term == tx.term {
+						tx.depends = max(tx.depends, op.id)
+						n += tx.countChange(s, key, !op.gone(tx.now))
+					}
+				}
+			}
+		})
 	}
 	for _, key := range tx.order {
-		_, stored := tx.db.kd.shard(key).m[key]
-		deleted := tx.pending[key].deleted
-		switch {
-		case deleted && stored:
-			n--
-		case !deleted && !stored:
-			n++
-		}
+		n += tx.countChange(tx.db.kd.shard(key), key, !tx.pending[key].deleted)
 	}
 	return n
 }
@@ -865,6 +893,20 @@ func (tx *Tx) Scan(cursor uint64, count int, match func(string) bool, kind func(
 				}
 				if visible && (match == nil || match(key)) && tx.ofKind(int(i), s, key, kind) {
 					keys = append(keys, key)
+				}
+			}
+			if tx.term != 0 {
+				for key, op := range s.proposed {
+					_, stored := s.m[key]
+					_, shadowed := tx.pending[key]
+					if stored || shadowed || op.term != tx.term {
+						continue
+					}
+					examined++
+					tx.depends = max(tx.depends, op.id)
+					if !op.gone(tx.now) && (match == nil || match(key)) && (kind == nil || kind(op.kind)) {
+						keys = append(keys, key)
+					}
 				}
 			}
 			for _, key := range tx.order {
@@ -1076,6 +1118,9 @@ func (gb *groupBatch) apply(tx *Tx) {
 		s := tx.db.kd.shard(key)
 		op := tx.pending[key]
 		if op.deleted {
+			if tx.db.opts.DeferExpiry && s.m[key].expired(tx.db.nowMs()) {
+				tx.db.expiredKeys.Add(1)
+			}
 			s.remove(key)
 			continue
 		}

@@ -4,25 +4,41 @@ Versions are listed newest first. CasketDB was called BitKV up to and including 
 
 ## Unreleased
 
+The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This is not a stable release. See the [release checklist](docs/release.md).
+
+### Upgrading from v0.15
+
+- Stop client writes, wait for replication to catch up, stop the cluster and back up each node's data and Raft state together. Upgrade all voters and learners before restarting. Do not mix the two expiry policies or let older nodes write `SYSTEM` after loading functions. See [upgrades](docs/replication.md#upgrades).
+- The data and Raft entry formats are unchanged. A malformed `SYSTEM` now prevents the server from starting. Restore a known-good copy rather than deleting it.
+
 ### Added
 
 - Lua scripts and functions through [github.com/acneism/lua](https://github.com/acneism/lua): EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT LOAD, EXISTS, FLUSH and KILL, FCALL, FCALL_RO, and FUNCTION LOAD, DELETE, FLUSH, LIST, STATS, DUMP, RESTORE and KILL. A script runs as one transaction on the keys it declares and replicates as its effects. Function libraries are stored in `SYSTEM` and replicated like users. Trigonometric functions come from [github.com/acneism/lua-libm](https://github.com/acneism/lua-libm), LGPL-2.1-or-later, and match Redis to the last bit. See [scripts and functions](docs/commands.md#scripts-and-functions) and [ADR 13](docs/adr/0013-lua-scripting.md).
 - TIME.
 - The ACL category `@scripting`.
-- The container image carries the licenses and notices of CasketDB and of the modules it is built from in `/licenses`.
+- The container image carries the licenses and notices of CasketDB and of the modules it is built from in `/licenses`. CI checks the image and tests TLS, authentication, ACLs, TTLs and a stored function across container replacement on the same volume.
 - A Dockerfile builds a distroless image with the static binary, running as a non-root user, listening on `0.0.0.0:6379` and keeping data in the volume `/data`. Multi-platform builds cross-compile without emulation. See [quick start](README.md#quick-start).
 - [Benchmarks](docs/benchmarks.md) compare CasketDB with Redis 7.2 and etcd 3.7 on the same machine, with the method and the commands to repeat them.
 
 ### Changed
 
+- Builds and the Docker builder now use Go 1.27.5 or newer for standard-library security fixes. Go source and module files use LF on Windows too.
+- The server checks configuration ranges and Raft flag combinations before opening the database. Raft takes a separate directory lock. Without Raft state, bootstrap and join now reject indexed keys, stored `SYSTEM` or a nonzero durable index. Standalone startup rejects a nonzero durable index or Raft state in the default location.
+- Cluster writes, `SYSTEM` replacements and published messages are limited to [63 MiB per encoded proposal](docs/replication.md#writes-on-the-leader). Larger proposals fail before reaching the Raft log.
 - A transaction that touches a key outside the shards it locked runs again with every shard locked. Only scripts can do that.
 - `SYSTEM` may hold function libraries without users. `-requirepass` is ignored only once users are stored in it.
-- A pipeline of commands that each touch one key, such as SET or LPUSH, no longer commits across logs in two phases. Each log's part commits on its own, and the shard locks are released before the write instead of after it. Such a pipeline is not atomic across a crash, as in Redis; MULTI/EXEC and commands with several keys still are. See [how a write reaches disk](docs/persistence.md#how-a-write-reaches-disk).
+- A pipeline of commands that each touch one key, such as SET or LPUSH, no longer commits across logs in two phases. Each log's part commits on its own, and the shard locks are released before the write instead of after it. Such a pipeline is not atomic across a process crash, as in Redis; MULTI/EXEC and commands with several keys still are. Power loss is different: cross-log atomicity requires `appendfsync always`. See [how a write reaches disk](docs/persistence.md#how-a-write-reaches-disk).
 - A transaction over several shards no longer waits for a busy shard while it holds the others. It releases them, waits for that shard, and tries again; after four rounds it falls back to locking in order.
 - Together, on four clients pipelining SET, these changes raised throughput by 10–30% and cut the 99th percentile latency from about 0.5 s to about 70 ms on the benchmark machine. At full load the median rose from about 3 ms to 8 ms, as the wait is now shared out evenly instead of falling on a few unlucky batches.
 
 ### Fixed
 
+- [Replicate expiry deletes from the leader](docs/adr/0014-replicated-expiry.md). A delayed PERSIST or TTL extension no longer loses collection members on a follower after a restart, merge or snapshot. Standalone expiry also invalidates tracked keys.
+- Check the file list, record checksums, `SYSTEM` and durable index before clearing a snapshot target. Reads during installation return `TRYAGAIN` instead of exposing a partial copy.
+- Do not discard valid records following a damaged checksum or length during tail repair. Fall back to the data file for incomplete hints and reject misplaced log records. Sync writes that displaced records during merge before publishing the swap. Report previous data log failures on `SAVE` and shutdown.
+- Include pending writes of the same term in transaction-wide scans and key counts. Release member proposals for all generations applied in a single batch.
+- Prepare function changes separately from live Lua state. A failed save no longer changes live functions; ACL changes preserve unchanged libraries. `CONFIG GET requirepass` no longer returns an ignored or obsolete password.
+- Respect XREADGROUP key permissions when the group or consumer is named `STREAMS`. Reject invalid sparse HyperLogLogs and digit separators in floating-point arguments before changing data.
 - SPOP, SRANDMEMBER, HRANDFIELD and ZRANDMEMBER read every member of a large collection on each call: SPOP on a set of 95,000 members ran 31 times a second. They now pick among 16 members near a random place in the member table, as Redis does, and the same test runs about 25,000 SPOPs a second. See [random members](docs/commands.md#random-members).
 
 ## v0.15 — 2026-10-06

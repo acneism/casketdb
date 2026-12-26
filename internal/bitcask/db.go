@@ -41,7 +41,7 @@ type Stats struct {
 type DB struct {
 	dir    string
 	opts   Options
-	lock   *fileLock
+	unlock func() error
 	kd     *keydir
 	groups []*logGroup
 
@@ -60,6 +60,7 @@ type DB struct {
 	syncPolicy  atomic.Int32
 
 	expireCursor int
+	expiryWriter atomic.Pointer[func(Scope, func(*Tx) error) error]
 
 	sysMu    sync.Mutex
 	system   []byte
@@ -76,13 +77,14 @@ func (db *DB) nowMs() int64 {
 	return db.opts.Now().UnixMilli()
 }
 
-func Open(dir string, opts Options) (*DB, error) {
-	if opts.MaxFileSize <= 0 {
-		opts.MaxFileSize = DefaultOptions().MaxFileSize
+func (db *DB) retentionTime() int64 {
+	if db.opts.DeferExpiry {
+		return math.MinInt64
 	}
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
+	return db.nowMs()
+}
+
+func LockDir(dir string) (func() error, error) {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, err
 	}
@@ -90,13 +92,27 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db := &DB{dir: dir, opts: opts, lock: lock, kd: newKeydir(), stop: make(chan struct{})}
+	return sync.OnceValue(lock.unlock), nil
+}
+
+func Open(dir string, opts Options) (*DB, error) {
+	if opts.MaxFileSize <= 0 {
+		opts.MaxFileSize = DefaultOptions().MaxFileSize
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	unlock, err := LockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	db := &DB{dir: dir, opts: opts, unlock: unlock, kd: newKeydir(), stop: make(chan struct{})}
 	db.SetSync(opts.Sync)
 	if err := db.open(); err != nil {
 		for _, g := range db.groups {
 			_ = g.closeFiles()
 		}
-		_ = lock.unlock()
+		_ = unlock()
 		return nil, err
 	}
 	db.startBackground()
@@ -104,6 +120,9 @@ func Open(dir string, opts Options) (*DB, error) {
 }
 
 func (db *DB) open() error {
+	if err := db.loadSystem(); err != nil {
+		return err
+	}
 	dirs, err := db.layout()
 	if err != nil {
 		return err
@@ -125,9 +144,6 @@ func (db *DB) open() error {
 		return err
 	}
 	db.txBase = binary.LittleEndian.Uint64(seed[:])
-	if err := db.loadSystem(); err != nil {
-		return err
-	}
 	return db.load()
 }
 
@@ -178,15 +194,17 @@ func (db *DB) unlockGroups() {
 func (db *DB) Close() error {
 	db.stopOnce.Do(func() { close(db.stop) })
 	db.wg.Wait()
-	_ = db.reserveMarks()
+	err := db.reserveMarks()
 	db.lockGroups()
 	defer db.unlockGroups()
 	if db.closed.Load() {
 		return nil
 	}
 	db.closed.Store(true)
-	var err error
-	if db.failure() == nil {
+	if err == nil {
+		err = db.failure()
+	}
+	if err == nil {
 		for _, g := range db.groups {
 			if err = g.waitWritten(g.seq); err != nil {
 				break
@@ -202,7 +220,7 @@ func (db *DB) Close() error {
 			err = cerr
 		}
 	}
-	if lerr := db.lock.unlock(); lerr != nil && err == nil {
+	if lerr := db.unlock(); lerr != nil && err == nil {
 		err = lerr
 	}
 	return err
@@ -387,7 +405,7 @@ func (db *DB) LinkFiles(dir string) (int, []SnapshotFile, error) {
 				return 0, nil, err
 			}
 			hint := filepath.Join(g.dir, fileName(id, hintExt))
-			if st, err := os.Stat(hint); err == nil {
+			if st, err := os.Stat(hint); err == nil && st.Size() > 0 {
 				if err := add(hint, st.Size()); err != nil {
 					return 0, nil, err
 				}

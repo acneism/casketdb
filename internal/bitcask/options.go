@@ -39,6 +39,8 @@ func ParseSyncPolicy(s string) (SyncPolicy, error) {
 	return 0, fmt.Errorf("bitcask: unknown sync policy %q", s)
 }
 
+const MaxLogs = numShards
+
 type Options struct {
 	MaxFileSize    int64
 	Sync           SyncPolicy
@@ -46,6 +48,9 @@ type Options struct {
 	MergeMinBytes  int64
 	MergeInterval  time.Duration
 	ExpireInterval time.Duration
+	DeferExpiry    bool
+	VerifyData     bool
+	ValidateSystem func([]byte) error
 	Logs           int
 	Now            func() time.Time
 }

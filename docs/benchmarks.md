@@ -6,7 +6,7 @@ All numbers below were measured on one machine: AMD Ryzen 5 3500U (4 cores, 8 th
 
 Measured on 2026-10-06 under WSL2. The builds were:
 
-- CasketDB at commit bbe90eb: v0.15.0 with the changes listed as Unreleased in the [changelog](../CHANGELOG.md);
+- CasketDB at commit `bbe90eb`, after `v0.15.0` and before `1.0.0-rc.1`;
 - Redis 7.2.16, built with its default jemalloc;
 - etcd 3.7.2.
 

@@ -135,7 +135,7 @@ func (g *logGroup) writeCommits(txids []uint64) error {
 func (g *logGroup) load() (*loadState, error) {
 	st := &loadState{
 		g:              g,
-		now:            g.db.nowMs(),
+		now:            g.db.retentionTime(),
 		parts:          make(map[uint64]*txPart),
 		commits:        make(map[uint64]bool),
 		touched:        make(map[string]recPos),
@@ -154,10 +154,11 @@ func (g *logGroup) load() (*loadState, error) {
 		}
 		g.files[id] = df
 		g.totalBytes.Add(df.size)
-		if fileExists(filepath.Join(g.dir, fileName(id, hintExt))) && st.loadHint(df) == nil {
+		hasHint := fileExists(filepath.Join(g.dir, fileName(id, hintExt)))
+		if hasHint && !g.db.opts.VerifyData && st.loadHint(df) == nil {
 			continue
 		}
-		flushed, err := st.loadData(df, i == len(ids)-1)
+		flushed, err := st.loadData(df, !hasHint && !g.db.opts.VerifyData && i == len(ids)-1)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +206,15 @@ func (st *loadState) loadData(df *dataFile, last bool) (bool, error) {
 			break
 		}
 		if err != nil {
+			if errors.Is(err, ErrCorrupt) {
+				return false, fmt.Errorf("%w: %s at offset %d", err, df.f.Name(), sc.offset)
+			}
 			if errors.Is(err, errTorn) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if last {
+					if err := checkTornTail(df.f, sc.offset, df.size); err != nil {
+						return false, fmt.Errorf("%w: %s at offset %d", err, df.f.Name(), sc.offset)
+					}
+				}
 				break
 			}
 			return false, err
@@ -215,12 +224,18 @@ func (st *loadState) loadData(df *dataFile, last bool) (bool, error) {
 			continue
 		}
 		if txid, parts, ok := decodeTxHeader(batch[0]); ok {
+			if !st.validKeys(batch[1:]) {
+				return false, fmt.Errorf("%w: misplaced transaction in %s at offset %d", ErrCorrupt, df.f.Name(), committed)
+			}
 			st.applyPart(df.id, txid, parts, batch[1:])
 		} else if txid, ok := decodeControl(batch[0], flagTxCommit); ok && len(batch) == 1 {
 			st.commits[txid] = true
 		} else if index, ok := decodeControl(batch[0], flagMark); ok && len(batch) == 1 {
 			st.mark = max(st.mark, index)
 		} else {
+			if !st.validKeys(batch) {
+				return false, fmt.Errorf("%w: misplaced record in %s at offset %d", ErrCorrupt, df.f.Name(), committed)
+			}
 			for _, r := range batch {
 				if st.apply(df.id, r) {
 					flushed = true
@@ -248,6 +263,23 @@ func (st *loadState) loadData(df *dataFile, last bool) (bool, error) {
 	return flushed, nil
 }
 
+func (st *loadState) validKeys(batch []rawRecord) bool {
+	for _, r := range batch {
+		switch {
+		case r.flags&flagFlush != 0:
+			continue
+		case r.flags&flagMember != 0:
+			ref, ok := parseMemberKey(r.key)
+			if !ok || st.g.db.groupOfKey(ref.key) != st.g {
+				return false
+			}
+		case st.g.db.groupOfShard(shardIndex(r.key)) != st.g:
+			return false
+		}
+	}
+	return true
+}
+
 func (st *loadState) loadHint(df *dataFile) error {
 	f, err := os.Open(filepath.Join(st.g.dir, fileName(df.id, hintExt)))
 	if err != nil {
@@ -256,9 +288,13 @@ func (st *loadState) loadHint(df *dataFile) error {
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 256<<10)
 	var h [hintHeaderSize]byte
+	var next int64
 	for {
 		if _, err := io.ReadFull(r, h[:]); err != nil {
 			if err == io.EOF {
+				if next != df.size {
+					return ErrCorrupt
+				}
 				return nil
 			}
 			return err
@@ -269,9 +305,11 @@ func (st *loadState) loadHint(df *dataFile) error {
 		member := keyLen&hintMemberBit != 0
 		keyLen &^= hintMemberBit
 		valueLen := binary.LittleEndian.Uint32(h[24:])
-		if offset < 0 || offset+int64(headerSize)+int64(keyLen)+int64(valueLen) > df.size {
+		size := int64(headerSize) + int64(keyLen) + int64(valueLen)
+		if offset != next || size > df.size-next {
 			return ErrCorrupt
 		}
+		next += size
 		raw := make([]byte, keyLen)
 		if _, err := io.ReadFull(r, raw); err != nil {
 			return err
@@ -280,12 +318,17 @@ func (st *loadState) loadHint(df *dataFile) error {
 			return ErrCorrupt
 		}
 		if member {
-			if r, ok := parseMemberKey(raw); ok {
-				st.members[r] = entry{fileID: df.id, offset: offset, valueSize: valueLen}
+			r, ok := parseMemberKey(raw)
+			if !ok || st.g.db.groupOfKey(r.key) != st.g {
+				return ErrCorrupt
 			}
+			st.members[r] = entry{fileID: df.id, offset: offset, valueSize: valueLen}
 			continue
 		}
 		key := string(raw)
+		if st.g.db.groupOfKey(key) != st.g {
+			return ErrCorrupt
+		}
 		if _, ok := st.touched[key]; ok {
 			st.touched[key] = recPos{df.id, offset}
 		}

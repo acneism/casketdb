@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	Version         = "0.15.0"
+	Version         = "1.0.0-rc.1"
 	redisVersion    = "7.2.0"
 	redisVersionNum = 0x070200
 )
@@ -110,9 +110,12 @@ func New(db *bitcask.DB, cfg Config) *Server {
 		byID:      make(map[int64]*client),
 		done:      make(chan struct{}),
 		throttle:  authThrottle{hosts: make(map[string]failures)},
-		lua:       redis.NewEngine(redis.Config{Version: redisVersion, VersionNum: redisVersionNum, Math: &exactMath}),
+		lua:       newLuaEngine(),
 	}
-	s.pass.Store(&cfg.RequirePass)
+	hasUsers := storedUsers(db.System())
+	if !hasUsers {
+		s.pass.Store(&cfg.RequirePass)
+	}
 	s.users = newUsers(cfg.RequirePass)
 	db.WatchSystem(s.loadSystem)
 	db.WatchWrites(func(key string) {
@@ -124,7 +127,7 @@ func New(db *bitcask.DB, cfg Config) *Server {
 		cfg.Replica.WatchLeadership(s.blocked.wakeAll)
 		cfg.Replica.WatchPublish(s.subs.publish)
 	}
-	if storedUsers(db.System()) && cfg.RequirePass != "" {
+	if hasUsers && cfg.RequirePass != "" {
 		logger.Warn("-requirepass is ignored: users are stored in the database; change the password with CONFIG SET requirepass or ACL SETUSER default")
 	}
 	s.maxBulk.Store(int64(cfg.MaxBulkLen))
@@ -132,7 +135,15 @@ func New(db *bitcask.DB, cfg Config) *Server {
 }
 
 func (s *Server) password() string {
-	return *s.pass.Load()
+	pass := s.pass.Load()
+	if pass == nil || *pass == "" {
+		return ""
+	}
+	p := s.users.get("default").perms.Load()
+	if len(p.passwords) != 1 || !p.accepts([]byte(*pass)) {
+		return ""
+	}
+	return *pass
 }
 
 func (s *Server) Serve(ln net.Listener) error {
@@ -475,14 +486,13 @@ func (s *Server) call(cmd command, args [][]byte) (reply, error) {
 }
 
 func (s *Server) view(scope bitcask.Scope, fn func(tx *bitcask.Tx) error) error {
+	view := s.db.View
 	if s.cfg.Replica != nil {
-		if err := s.cfg.Replica.ReadBarrier(); err != nil {
-			return err
-		}
+		view = s.cfg.Replica.View
 	}
-	err := s.db.View(scope, fn)
+	err := view(scope, fn)
 	if errors.Is(err, bitcask.ErrNotLocked) {
-		err = s.db.View(bitcask.All(), fn)
+		err = view(bitcask.All(), fn)
 	}
 	return err
 }

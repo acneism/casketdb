@@ -1,13 +1,13 @@
 # Replication
 
-A CasketDB cluster is 3 or 5 nodes that hold the same data and agree on every write through Raft, using the library [github.com/acneism/raft](https://github.com/acneism/raft). Each node stores a full copy; there is no sharding between nodes.
+A typical CasketDB cluster has 3 or 5 voters that agree on every write through Raft, using the library [github.com/acneism/raft](https://github.com/acneism/raft). Each node stores a full copy; there is no sharding between nodes.
 
 ## Guarantees
 
-- **A write is acknowledged only after a majority of nodes has it in the Raft log** and the leader has applied it. If the leader fails, the new leader has every acknowledged write. Redis replication, by contrast, is asynchronous and can lose acknowledged writes on failover.
+- **A write is acknowledged only after a majority of voters has it in the Raft log** and the leader has applied it. If the leader fails, the new leader has every acknowledged write. Redis replication, by contrast, is asynchronous and can lose acknowledged writes on failover.
 - **Writes go to the leader only.** Followers answer `-READONLY You can't write against a read only replica.`
-- **Every node serves reads.** By default a read may be stale: a follower, or a leader that has just lost its leadership, can return data that is behind the latest write. With `-raft-reads linearizable` or `lease`, a read reflects every write acknowledged before it started; see [consistent reads](#consistent-reads). Reads never see uncommitted data.
-- **A cluster of 3 survives one failed node, a cluster of 5 survives two.**
+- **Every node serves reads.** By default a read may be stale: a follower, or a leader that has just lost its leadership, can return data that is behind the latest write. [Consistent reads](#consistent-reads) wait for committed writes, but [expiry](#expiry) still uses the reading node's clock. Reads never see uncommitted data.
+- **A cluster of 3 voters survives one failed voter, a cluster of 5 survives two.**
 
 ## Starting a cluster
 
@@ -24,7 +24,9 @@ The address in `-raft-peers` is how the other nodes reach that node's Raft trans
 
 A failed leader is replaced after an election timeout, 1 s by default. `-raft-election-timeout` changes it; heartbeats go ten times as often. A lower value speeds up failover on a fast network, a higher one avoids needless elections across slow links.
 
-A node whose data directory holds keys but has no Raft state refuses to start: joining it would make the nodes diverge. To turn an existing single-node database into a cluster, start the cluster empty and load the data through a client.
+Without Raft state, a node refuses to start a cluster or join one with `-raft-join` if its database has any indexed keys, a `SYSTEM` file or a nonzero [durable index](#durable-index-and-log-compaction). An empty `DBSIZE` is not enough: expired keys can still be in the index, and `FLUSHDB` does not clear `SYSTEM` or reset the durable index. To turn an existing single-node database into a cluster, start the cluster empty and load the data through a client.
+
+Conversely, a standalone start is refused if the database has a nonzero durable index or the default `<dir>/raft` contains Raft state. This cannot detect a separate Raft directory if the node has not persisted an index yet. Keep the full startup configuration with the backup.
 
 ## Finding the leader
 
@@ -34,9 +36,11 @@ A node whose data directory holds keys but has no Raft state refuses to start: j
 
 The leader replicates the effects of a command, not the command. It runs the command in an ordinary transaction and sends the resulting operations — key, value, absolute expiry time, deletion — to Raft. As a result:
 
-- INCR, APPEND and `SET … EX` give the same result on every node, because the time and the read happen once, on the leader;
-- applying an entry twice is harmless, since the operations are absolute;
-- WATCH and EXEC are checked on the leader against its local versions.
+- every node stores the same result of INCR or APPEND and the same absolute deadline for `SET … EX`;
+- replaying a data operation is harmless, since the operation is absolute;
+- WATCH records versions on the node serving it. EXEC checks them there; an EXEC with writes must run on the leader.
+
+A change to users or function libraries replaces the whole `SYSTEM` file through Raft. A script replicates its changes to keys, not the script.
 
 PUBLISH and SPUBLISH run on the leader and travel through the Raft log as entries of their own; every node hands the message to its own subscribers when it applies the entry, so a client subscribed on any node receives it. See [pub/sub](commands.md#pubsub).
 
@@ -47,6 +51,10 @@ The transaction proposes its operations to Raft while it still holds its key loc
 A write command that ends up changing nothing — DEL or GETDEL of a missing key, SETNX of an existing key, EXPIRE of a missing key — still waits until the proposed values it read are committed before it answers. Its answer never rests on a write that could still be lost.
 
 Reads see only committed values.
+
+The limit is **63 MiB per encoded Raft proposal**, not per key or per argument. For a batch of pipelined writes, an EXEC or a script, the keys, member names, values and encoding overhead of all its changes count together. Even a short APPEND can exceed the limit: the leader replicates the resulting string. The same limit applies to a `SYSTEM` replacement and to each PUBLISH or SPUBLISH.
+
+The leader rejects a larger proposal with `ERR replica: proposal too large for the raft transport` before it reaches the log. Raising `-proto-max-bulk-len` does not raise this limit.
 
 ## Leader changes
 
@@ -71,7 +79,7 @@ Changes go one at a time and run on the leader. A second change while one is in 
    "n4=10.0.0.4:7000,n1=10.0.0.1:7000,n2=10.0.0.2:7000,n3=10.0.0.3:7000"
    ```
 
-2. Start the new node with an empty data directory, `-raft-join`, the cluster's `-raft-cluster-id` if it has one, and that `-raft-peers` value. When every member runs v0.15 or later, `-raft-peers` may list only the new node: it learns the members from the connections they open to it. An older member is reached only if the list names it. The node may also be started before step 1.
+2. Use the same version as the rest of the cluster. Start the new node with empty data and Raft directories, `-raft-join`, the cluster's `-raft-cluster-id` if it has one, and that `-raft-peers` value. When every member runs v0.15 or later, `-raft-peers` may list only the new node: it learns the members from the connections they open to it. An older member is reached only if the list names it. The node may also be started before step 1.
 
    ```bash
    CASKETDB_REQUIREPASS=secret casketdb -addr 10.0.0.4:6379 -dir data -raft-id n4 -raft-join \
@@ -117,7 +125,7 @@ While the transfer runs, usually for well under a second, the leader rejects wri
 
 ## Consistent reads
 
-`-raft-reads` sets how a node answers read commands — GET, MGET, EXISTS, TTL, KEYS, SCAN and the others, and EXEC of a transaction without writes. Writes always go through Raft and are not affected.
+`-raft-reads` sets how a node answers read commands — GET, MGET, EXISTS, TTL, KEYS, SCAN and the others — as well as WATCH and EXEC of a transaction without writes. Writes always go through Raft and are not affected.
 
 | Mode | How a read works | Guarantee |
 | --- | --- | --- |
@@ -125,7 +133,7 @@ While the transfer runs, usually for well under a second, the leader rejects wri
 | `linearizable` | The node asks the leader for its commit index. The leader confirms that it is still the leader with one heartbeat round to a majority, concurrent reads sharing the round. The node waits until it has applied that index, then reads its own data | Linearizable: the read sees every write acknowledged before it started |
 | `lease` | Like `linearizable`, but the leader answers from its lease without a heartbeat round. Followers still ask the leader | Linearizable as long as node clocks run at rates that differ by at most `-raft-max-clock-drift` |
 
-A consistent read works on any node: a follower forwards the question to the leader and then reads its own data, so followers take read load off the leader. It never sees the proposed values of writes still in flight, only the state up to the confirmed commit index.
+A consistent read works on any node: a follower forwards the question to the leader and then reads its own data, so followers take read load off the leader. The confirmed index is a lower bound: the read can see later applied writes, but never proposed values. The read barrier does not synchronize clocks or make [expiring keys](#expiry) disappear at the same instant on every node.
 
 If no leader confirms the read within two election timeouts (2 s by default), the node answers `-TRYAGAIN No leader confirmed the read, retry.` Retrying is always safe. A node cut off from the majority, including a leader that has been deposed and does not know it yet, refuses consistent reads instead of answering with stale data.
 
@@ -148,14 +156,21 @@ With `-appendfsync no`, the data files are fsynced every 30 seconds, so the dura
 
 ## Snapshots
 
-A snapshot is taken only when a follower falls behind the start of the leader's log. It hard-links the data and hint files and adds a list of their lengths, so it costs time proportional to the number of files, not the data size. A node keeps only its latest snapshot in `<raft-dir>/snap/`. While it is kept, files that a merge deleted still take disk space.
+A follower or learner that needs entries the leader has already dropped catches up from a snapshot. The snapshot lists the data and hint files and `SYSTEM`, if present, with their lengths. It hard-links the files where possible and copies them otherwise. A node keeps only its latest snapshot in `<raft-dir>/snap/`. Files held by hard links still take disk space after a merge.
 
-A follower restores a snapshot through a temporary database in `<raft-dir>/restore`, then clears its own data and copies the keys in batches. Peak memory is about twice the key index. An interrupted restore is marked in the Raft log and repeated on the next start.
+The follower first checks the snapshot index and the file list against the files on disk. It copies just the listed lengths into a temporary database in `<raft-dir>/restore`, scans the data even when there are hints and checks that the durable index matches the snapshot index. If `SYSTEM` is present, the server validates its stored users and restores the function dump in an isolated Lua engine during this check, before the target database is flushed. Only the last unhinted data file of a log may have grown beyond its listed length.
+
+A failed preflight leaves the local database intact. Only after preflight succeeds does the follower clear its keyspace, copy the data in batches, replace `SYSTEM` and sync at the snapshot index. Allow space for the temporary copy and memory for both key indexes. Installation is not an atomic file swap: an interrupted restore is marked in the Raft log and repeated on the next start.
+
+During installation, or if it is left incomplete, a data read that passes its read barrier gets `-TRYAGAIN Snapshot installation in progress, retry.` instead of a partial result. This includes local reads, WATCH and read-only EXEC. Retry on another node or wait for installation to finish. If EXEC returned the error, start the transaction again.
 
 ## Raft directory
 
+Give each node its own `-raft-dir` (default `<dir>/raft`). The node holds a separate lock on it until it closes. On systems with file locking, a second open fails even if the nodes use different data directories.
+
 ```
 raft/
+  LOCK        directory lock
   wal/        log segments, term and vote (hardstate), compaction and snapshot bounds (meta)
   snap/       snapshots
   restore/    temporary database while a snapshot is being restored
@@ -195,7 +210,11 @@ These flags cover only traffic between nodes. Serve clients over TLS with `-tls-
 
 ## Upgrades
 
-Nodes negotiate the version of the protocol they speak to each other, so a release that keeps the protocol compatible can be rolled through the cluster one node at a time. The [changelog](../CHANGELOG.md) says when a release breaks compatibility and all nodes have to be upgraded together, as the move from v0.10 does.
+Nodes negotiate the Raft wire protocol, not how they apply entries, interpret `SYSTEM` or expire keys. Check the [changelog](../CHANGELOG.md) for the releases you are crossing. A compatible wire protocol alone does not make a rolling upgrade safe.
+
+**Do not mix nodes that expire keys independently with nodes that replicate expiry.** An older leader does not replicate background expiry, and an older follower can discard collection members needed by a delayed [PERSIST](#expiry). The deletes use the existing log format, so a successful connection does not detect this difference.
+
+For this change, stop client writes, let all members catch up and stop the cluster. Back up each node's data and Raft directories as a pair. Upgrade every voter and learner before restarting any of them, each with its own directories. Do not open a cluster database as a standalone server. Upgrading cannot recover members already discarded by an older node.
 
 ## Running without fsync
 
@@ -203,7 +222,11 @@ Nodes negotiate the version of the protocol they speak to each other, so a relea
 
 ## Expiry
 
-Each node expires keys by its own clock. On a follower, a key can stay visible for as long as the clocks differ. Keep node clocks in sync with NTP.
+**Visibility follows local time.** Once a node's clock reaches the absolute deadline, the key reads as missing. Local reads need no leader for this. KEYS, SCAN and DBSIZE exclude the key. `INFO keyspace` counts indexed keys, so it can still include the key. Even with `linearizable` or `lease` reads, two nodes with different clocks can disagree near the deadline. Keep clocks in sync with NTP.
+
+**Only a leader ready to accept writes proposes expiry deletes.** It rechecks the keys under lock and skips keys with a pending write. Every node removes the key and its member table when it applies the delete, not when its own clock reaches the deadline. Without a majority, cleanup can lag behind visibility. Merge reclaims the old records later.
+
+For example, the leader accepts PERSIST on a large hash just before its deadline. A follower applies that change after the old deadline, perhaps after a restart. The change clears the deadline on the hash, but does not send its fields again. Keeping the fields through restart, merge and snapshot restore makes the whole hash visible again. A new PERSIST on a key already expired on the leader still returns 0. See [ADR 14](adr/0014-replicated-expiry.md).
 
 ## Limitations
 

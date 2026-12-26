@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,85 @@ import (
 	"github.com/acneism/casketdb/internal/bitcask"
 	"github.com/acneism/casketdb/internal/testcert"
 )
+
+func TestInvalidSettingsFailBeforeOpen(t *testing.T) {
+	for name, set := range map[string]func(*config){
+		"maxclients":            func(c *config) { c.maxClients = -1 },
+		"timeout":               func(c *config) { c.timeout = -time.Second },
+		"proto-max-bulk-len":    func(c *config) { c.maxBulk = 0 },
+		"max-file-size":         func(c *config) { c.opts.MaxFileSize = 0 },
+		"logs":                  func(c *config) { c.opts.Logs = bitcask.MaxLogs + 1 },
+		"raft-reads":            func(c *config) { c.raftReads = "unsupported" },
+		"merge-ratio":           func(c *config) { c.opts.MergeRatio = math.NaN() },
+		"merge-min-bytes":       func(c *config) { c.opts.MergeMinBytes = -1 },
+		"merge-interval":        func(c *config) { c.opts.MergeInterval = -1 },
+		"raft-id":               func(c *config) { c.raftPeers = "n=localhost:7000" },
+		"raft-peers":            func(c *config) { c.raftID = "n" },
+		"raft-max-clock-drift":  func(c *config) { c.raftDrift = math.Inf(1) },
+		"raft-election-timeout": func(c *config) { c.raftTimeout = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config{dir: filepath.Join(t.TempDir(), "data"), opts: bitcask.DefaultOptions(), maxBulk: 512 << 20, fsync: "everysec", raftReads: "local", raftTimeout: time.Second, raftDrift: 0.1}
+			set(&cfg)
+			if err := run(slog.New(slog.DiscardHandler), cfg); err == nil || !strings.Contains(err.Error(), "-"+name) {
+				t.Fatalf("invalid -%s: %v", name, err)
+			}
+			if _, err := os.Stat(cfg.dir); !os.IsNotExist(err) {
+				t.Fatalf("touched the data directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestStandaloneRejectsReplicatedDatabase(t *testing.T) {
+	dir := t.TempDir()
+	db, err := bitcask.Open(dir, bitcask.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.MarkApplied(12)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{dir: dir, opts: bitcask.DefaultOptions(), maxBulk: 512 << 20, fsync: "everysec", raftReads: "local", raftTimeout: time.Second}
+	if err := run(slog.New(slog.DiscardHandler), cfg); err == nil || !strings.Contains(err.Error(), "-raft-id") {
+		t.Fatalf("standalone start on replicated data: %v", err)
+	}
+	db, err = bitcask.Open(dir, bitcask.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if db.DurableIndex() != 12 {
+		t.Fatalf("durable index after failed start: %d", db.DurableIndex())
+	}
+}
+
+func TestInvalidSystemPreventsStartup(t *testing.T) {
+	for _, image := range []string{
+		"", `null`, `{}`, `{"users":`, `{"users":{}}`,
+		`{"users":{"default":["#not-a-secret"]}}`,
+		`{"functions":"!"}`, `{"functions":"YmFk"}`,
+		`{"users":{"default":null}}`,
+		`{"users":{"default":["on"]},"users":null}`,
+		`{"users":{"default":["on"]},"unknown":true}`,
+		"{\"users\":{\"default\":[\"~\xff\"]}}",
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "SYSTEM")
+		if err := os.WriteFile(path, []byte(image), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{dir: dir, opts: bitcask.DefaultOptions(), maxBulk: 512 << 20, fsync: "everysec", raftReads: "local", raftTimeout: time.Second, raftDrift: 0.1}
+		err := run(slog.New(slog.DiscardHandler), cfg)
+		if err == nil || !strings.Contains(err.Error(), "SYSTEM") || strings.Contains(err.Error(), "not-a-secret") {
+			t.Errorf("invalid SYSTEM %q: %v", image, err)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != image {
+			t.Fatal("startup changed SYSTEM")
+		}
+	}
+}
 
 func TestListen(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
@@ -111,7 +191,8 @@ func TestRelog(t *testing.T) {
 	if err := db.Apply(ops, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetSystem([]byte("users")); err != nil {
+	const system = `{"users":{"default":["on","nopass","~*","+@all"]}}`
+	if err := db.SetSystem([]byte(system)); err != nil {
 		t.Fatal(err)
 	}
 	db.MarkApplied(42)
@@ -150,7 +231,7 @@ func TestRelog(t *testing.T) {
 	if len(before) != 601 || !maps.Equal(before, after) {
 		t.Fatalf("copied %d records, the source has %d", len(after), len(before))
 	}
-	if st := copied.Stats(); st.Logs != 8 || string(copied.System()) != "users" || copied.DurableIndex() != 42 {
+	if st := copied.Stats(); st.Logs != 8 || string(copied.System()) != system || copied.DurableIndex() != 42 {
 		t.Fatalf("copy has %d logs, system %q, durable index %d", st.Logs, copied.System(), copied.DurableIndex())
 	}
 }
