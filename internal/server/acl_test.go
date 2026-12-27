@@ -218,6 +218,105 @@ func TestAudit(t *testing.T) {
 	}
 }
 
+func TestACLExecRevocation(t *testing.T) {
+	const changed = "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: "
+	const commandDenied = changed + "no permission to execute the command or subcommand"
+	const keyDenied = changed + "no permission to touch the specified keys"
+	const script = "return redis.call('SET', KEYS[1], 'changed')"
+	for _, tt := range []struct {
+		name, rule, message, reason, context, object string
+		args                                         []string
+	}{
+		{"command", "-set", commandDenied, "command", "multi", "set", []string{"SET", "k", "changed"}},
+		{"second key", "resetkeys", keyDenied, "key", "multi", "k", []string{"MSET", "ok:x", "changed", "k", "changed"}},
+		{"unwatch", "-unwatch", commandDenied, "command", "multi", "unwatch", []string{"UNWATCH"}},
+		{"eval", "-eval", commandDenied, "command", "multi", "eval", []string{"EVAL", script, "1", "k"}},
+		{"eval key", "resetkeys", keyDenied, "key", "multi", "k", []string{"EVAL", "return 42", "1", "k"}},
+		{"function", "-fcall", commandDenied, "command", "multi", "fcall", []string{"FCALL", "nextval", "0"}},
+		{"lua", "-set", "ERR ACL failure in script:", "command", "lua", "set", []string{"EVAL", script, "1", "k"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, db, addr := startServer(t, t.TempDir())
+			defer stopServer(t, srv, db)
+			admin, app := dial(t, addr), dial(t, addr)
+			if tt.args[0] == "FCALL" {
+				admin.expect("counter", "FUNCTION", "LOAD", counterLibrary)
+			}
+			admin.expect(status("OK"), "ACL", "SETUSER", "app", "on", "nopass", "~*", "+@all")
+			app.expect(status("OK"), "AUTH", "app", "any")
+			app.expect(status("OK"), "MULTI")
+			app.expect(status("QUEUED"), tt.args...)
+			app.expect(status("QUEUED"), "INCR", "ok:counter")
+			admin.expect(status("OK"), "ACL", "SETUSER", "app", tt.rule, "~ok:*")
+			got, _ := app.do("EXEC").([]any)
+			if len(got) != 2 || got[1] != int64(1) {
+				t.Fatalf("EXEC = %#v", got)
+			}
+			if e, ok := got[0].(errReply); !ok || !strings.HasPrefix(string(e), tt.message) {
+				t.Errorf("EXEC[0] = %#v, want %q", got[0], tt.message)
+			}
+			admin.expect([]any{nil, nil, "1"}, "MGET", "k", "ok:x", "ok:counter")
+			if tt.args[0] == "FCALL" {
+				admin.expect(int64(1), "FCALL", "nextval", "0")
+			}
+			log, _ := admin.do("ACL", "LOG").([]any)
+			if len(log) != 1 {
+				t.Fatalf("ACL LOG = %#v", log)
+			}
+			e := log[0].([]any)
+			if e[1] != int64(1) || e[3] != tt.reason || e[5] != tt.context || e[7] != tt.object || e[9] != "app" {
+				t.Fatalf("unexpected ACL denial: %#v", e)
+			}
+		})
+	}
+}
+
+func TestACLExecTracking(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	admin, app := dial(t, addr), resp3(t, addr)
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "on", "nopass", "~*", "+@all")
+	app.expect(status("OK"), "AUTH", "app", "any")
+	app.expect(status("OK"), "CLIENT", "TRACKING", "ON", "OPTIN")
+	app.expect(status("OK"), "CLIENT", "CACHING", "YES")
+	app.expect(status("OK"), "MULTI")
+	app.expect(status("QUEUED"), "MGET", "ok:x", "private")
+	app.expect(status("QUEUED"), "GET", "ok:y")
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "resetkeys", "~ok:*")
+	got, _ := app.do("EXEC").([]any)
+	if len(got) != 2 || got[1] != nil {
+		t.Fatalf("EXEC = %#v", got)
+	}
+	if e, ok := got[0].(errReply); !ok || !strings.HasPrefix(string(e), "NOPERM") {
+		t.Errorf("EXEC[0] = %#v, want NOPERM", got[0])
+	}
+	admin.expect(status("OK"), "SET", "private", "1")
+	admin.expect(status("OK"), "SET", "ok:x", "1")
+	admin.expect(status("OK"), "SET", "ok:y", "1")
+	app.expectRead(respPush{"invalidate", strs("ok:y")})
+	app.expect(status("PONG"), "PING")
+}
+
+func TestACLExecRetry(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	admin, app := dial(t, addr), dial(t, addr)
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "on", "nopass", "~*", "+@all")
+	app.expect(status("OK"), "AUTH", "app", "any")
+	app.expect(status("OK"), "MULTI")
+	app.expect(status("QUEUED"), "PING")
+	app.expect(status("QUEUED"), "EVAL", "return redis.call('INCR', ARGV[1])", "0", "undeclared")
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "-ping")
+	got, _ := app.do("EXEC").([]any)
+	if len(got) != 2 || got[1] != int64(1) {
+		t.Fatalf("EXEC = %#v", got)
+	}
+	log, _ := admin.do("ACL", "LOG").([]any)
+	if len(log) != 1 || log[0].([]any)[1] != int64(1) {
+		t.Fatalf("want one denial after retry: %#v", log)
+	}
+}
+
 func TestACLLog(t *testing.T) {
 	srv, db, addr := startServer(t, t.TempDir())
 	defer stopServer(t, srv, db)

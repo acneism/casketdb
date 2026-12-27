@@ -541,23 +541,34 @@ func (us *users) delete(names []string) (int, bool) {
 	return deleted, true
 }
 
-func (s *Server) permission(c *client, cmd command, args [][]byte, context string) string {
-	p := c.user.perms.Load()
-	switch {
-	case p.all:
-		return ""
-	case !p.commands[cmd.id] && !openToEveryone(cmd, args):
-		s.aclLog.add("command", cmd.name, c.user.name, context, c)
-		return "NOPERM User " + c.user.name + " has no permissions to run the '" + cmd.name + "' command"
+func (p *perms) denied(cmd command, args [][]byte) (reason, object string) {
+	if p.all {
+		return "", ""
 	}
-	var kb [8]string
-	for _, key := range cmd.keys.extract(args, kb[:0]) {
-		if !p.keyAllowed(key) {
-			s.aclLog.add("key", key, c.user.name, context, c)
-			return "NOPERM No permissions to access a key"
+	if !p.commands[cmd.id] && !openToEveryone(cmd, args) {
+		return "command", cmd.name
+	}
+	if !p.allKeys {
+		var kb [8]string
+		for _, key := range cmd.keys.extract(args, kb[:0]) {
+			if !p.keyAllowed(key) {
+				return "key", key
+			}
 		}
 	}
-	return ""
+	return "", ""
+}
+
+func (s *Server) permission(c *client, cmd command, args [][]byte, context string) string {
+	reason, object := c.user.perms.Load().denied(cmd, args)
+	if reason == "" {
+		return ""
+	}
+	s.aclLog.add(reason, object, c.user.name, context, c)
+	if reason == "command" {
+		return "NOPERM User " + c.user.name + " has no permissions to run the '" + cmd.name + "' command"
+	}
+	return "NOPERM No permissions to access a key"
 }
 
 func aclContext(c *client) string {

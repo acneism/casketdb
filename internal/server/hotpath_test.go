@@ -39,7 +39,7 @@ func BenchmarkWriteBatch16(b *testing.B) {
 			srv, db, _ := startServer(b, b.TempDir())
 			b.Cleanup(func() { stopServer(b, srv, db) })
 			var buf bytes.Buffer
-			c := &client{w: resp.NewWriter(&buf)}
+			c := &client{w: resp.NewWriter(&buf), user: srv.autoUser()}
 			run := func(batch []queued) {
 				buf.Reset()
 				srv.runBatch(c, batch)

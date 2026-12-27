@@ -57,7 +57,7 @@ Up to 128 elements of up to 64 bytes a list is one value (`listpack`); beyond th
 
 ### Sorted sets
 
-Up to 128 members of up to 64 bytes a sorted set is one value (`listpack`), sorted when a command needs the order. Beyond that each member is a record of its own, and the members are also kept in score order in a skiplist in memory (`skiplist`), so ranks, counts and ranges take O(log n) plus the members returned. A sorted set never goes back to `listpack`. See [ADR 12](adr/0012-ordered-members.md).
+Up to 128 members of up to 64 bytes a sorted set is one value (`listpack`), sorted when a command needs the order. Beyond that each member is a record of its own. An in-memory B+ tree orders members by score and then by name. Ranks, counts and ranges on stored data take O(log n) plus the members returned. `OBJECT ENCODING` still answers `skiplist` for compatibility. A sorted set never goes back to `listpack`. See [ADR 15](adr/0015-paged-order-index.md).
 
 Differences from Redis:
 
@@ -68,7 +68,7 @@ ZUNION, ZINTER, ZDIFF, ZINTERCARD and their STORE forms accept sets as inputs, w
 
 ### Random members
 
-SPOP, SRANDMEMBER, HRANDFIELD and ZRANDMEMBER pick from a large collection (`hashtable` or `skiplist`) the way Redis does. They take a random place in the member table, look at the next 16 members, and pick one of those. A pick costs the same at any size, and members come out close to equally often, though not exactly. A count of half the collection or more reads every member and shuffles them. A negative count picks each member independently. A small collection is always read whole.
+SPOP, SRANDMEMBER, HRANDFIELD and ZRANDMEMBER pick from a large collection (`hashtable` or `skiplist`) the way Redis does. They start at a random place in the member table and pick from a window of up to 16 eligible members. Picks are approximate, not perfectly uniform. A sparse table or many excluded members can require a longer scan. A count of half the collection or more reads every member and shuffles them. A negative count picks each member independently. A small collection is always read whole.
 
 ### HyperLogLog
 
@@ -88,7 +88,7 @@ Distances use the sine, cosine and arcsine of Go, which can differ from those of
 
 ### Streams
 
-Each entry of a stream is a record of its own, and the IDs of the entries are kept in order in a skiplist in memory, without their fields, so XRANGE, XREVRANGE and XREAD find their start in O(log n) and read only the entries they return. An empty stream stays a key, as in Redis. `OBJECT ENCODING` answers `stream`.
+Each entry of a stream is a record of its own, and the IDs of the entries are kept in order in the [in-memory B+ tree](adr/0015-paged-order-index.md), without their fields, so XRANGE, XREVRANGE and XREAD find their start in O(log n) and read only the entries they return. An empty stream stays a key, as in Redis. `OBJECT ENCODING` answers `stream`.
 
 Differences from Redis:
 
@@ -138,7 +138,8 @@ Outside MULTI, KEYS, SCAN and DBSIZE lock one shard at a time. The result is not
 ### Transactions
 
 - EXEC runs the queued commands in one transaction and writes them as one atomic batch.
-- A queued command with an unknown name or a wrong argument count aborts EXEC with `EXECABORT`, as in Redis.
+- An unknown command, a wrong argument count or an ACL denial **while queueing** marks the transaction for `EXECABORT`. No queued command runs in that case.
+- After WATCH succeeds, EXEC checks the current command and key permissions again for each queued command. If permission was revoked, that element of the reply is `NOPERM`. The command does not run, even partially, and does not register reads for client tracking. Other permitted commands still run in order.
 - WATCH compares the position of a key's last write, and for a missing key a counter of the keys created and deleted in its shard, one of 1,024. Expiry of a watched key counts as a change, and so does a key created and deleted again between WATCH and EXEC.
 - WATCH can fire spuriously after a background merge moves a watched key, and, while a watched key is missing, when another key of its shard is created or deleted.
 - Connection and server commands (SELECT, INFO, CONFIG, FLUSHDB, SCRIPT, FUNCTION and others) are rejected inside MULTI with `ERR Command not allowed inside a transaction`. EVAL, EVALSHA and FCALL can be queued.
@@ -185,7 +186,7 @@ Users work as in Redis 6 and later. `default` always exists; `CONFIG SET require
 
 Users are kept in `SYSTEM` in the data directory and survive restarts. A stored user list overrides `-requirepass` at start, with a warning. A file holding only function libraries does not. Invalid stored state [prevents startup](persistence.md#crash-recovery). In a cluster a change to users is a Raft entry: run it on the leader, a follower answers `READONLY`, and every node applies it and includes it in snapshots. FLUSHDB does not touch users.
 
-`ACL SETUSER` understands `on`, `off`, `>password`, `<password`, `#hash`, `!hash`, `nopass`, `resetpass`, `~pattern`, `allkeys`, `resetkeys`, `+command`, `-command`, `+@category`, `-@category`, `allcommands`, `nocommands` and `reset`. A new user starts `off`, without passwords, keys or commands. The categories are `keyspace`, `read`, `write`, `string`, `bitmap`, `hash`, `set`, `list`, `sortedset`, `blocking`, `hyperloglog`, `geo`, `stream`, `pubsub`, `scripting`, `fast`, `slow`, `admin`, `dangerous`, `connection` and `transaction`, assigned as in Redis; `RAFT` is `@admin` and `@dangerous`. A denied command answers `NOPERM`, and inside MULTI it aborts EXEC. Inside a script it fails with `ERR ACL failure in script`, and `ACL LOG` records it with the context `lua`, as in Redis. `ACL LOG [count|RESET]` lists the latest denials of commands, keys and logins on this node, newest first, up to 128; a repeat within a minute adds to the count of its entry.
+`ACL SETUSER` understands `on`, `off`, `>password`, `<password`, `#hash`, `!hash`, `nopass`, `resetpass`, `~pattern`, `allkeys`, `resetkeys`, `+command`, `-command`, `+@category`, `-@category`, `allcommands`, `nocommands` and `reset`. A new user starts `off`, without passwords, keys or commands. The categories are `keyspace`, `read`, `write`, `string`, `bitmap`, `hash`, `set`, `list`, `sortedset`, `blocking`, `hyperloglog`, `geo`, `stream`, `pubsub`, `scripting`, `fast`, `slow`, `admin`, `dangerous`, `connection` and `transaction`, assigned as in Redis; `RAFT` is `@admin` and `@dangerous`. A denied command answers `NOPERM`. A pipeline uses the same permissions as individual commands. In [transactions](#transactions), a denial at queue time and a revocation before EXEC have different effects; both are logged with context `multi`. The outer EVAL or FCALL is checked with its declared keys. A denial inside a script fails with `ERR ACL failure in script` and is logged with context `lua`. `ACL LOG [count|RESET]` lists the latest denials of commands, keys and logins on this node, newest first, up to 128; a repeat within a minute adds to the count of its entry.
 
 Differences from Redis:
 

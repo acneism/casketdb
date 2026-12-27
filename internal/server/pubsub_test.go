@@ -63,6 +63,66 @@ func TestPubSub(t *testing.T) {
 	}
 }
 
+func TestSubscribedWritePipeline(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	sub, other := dial(t, addr), dial(t, addr)
+	sub.expect([]any{"subscribe", "c", int64(1)}, "SUBSCRIBE", "c")
+	writes := encode("MSET", "a", "1") + encode("MSET", "b", "2")
+	if _, err := sub.conn.Write([]byte(writes)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		sub.expectRead(errReply("ERR Can't execute 'mset': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"))
+	}
+	other.expect(int64(0), "EXISTS", "a", "b")
+	sub.expect([]any{"unsubscribe", "c", int64(0)}, "UNSUBSCRIBE", "c")
+	if _, err := sub.conn.Write([]byte(writes)); err != nil {
+		t.Fatal(err)
+	}
+	sub.expectRead(status("OK"))
+	sub.expectRead(status("OK"))
+	other.expect(strs("1", "2"), "MGET", "a", "b")
+}
+
+func TestSubscribedPartialPipeline(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	other := dial(t, addr)
+	for _, proto := range []string{"2", "3"} {
+		t.Run("RESP"+proto, func(t *testing.T) {
+			sub := dial(t, addr)
+			var ack any = []any{"subscribe", "c", int64(1)}
+			var want any = errReply("ERR Can't execute 'set': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+			var value any
+			if proto == "3" {
+				if _, ok := sub.do("HELLO", "3").(respMap); !ok {
+					t.Fatal("HELLO 3 did not return a map")
+				}
+				ack = respPush{"subscribe", "c", int64(1)}
+				want, value = status("OK"), "second"
+			}
+			sub.expect(ack, "SUBSCRIBE", "c")
+			writes := encode("SET", proto, "first") + encode("SET", proto, "second")
+			ping := encode("PING")
+			if _, err := sub.conn.Write([]byte(writes + ping[:len(ping)-1])); err != nil {
+				t.Fatal(err)
+			}
+			sub.expectRead(want)
+			sub.expectRead(want)
+			other.expect(value, "GET", proto)
+			if _, err := sub.conn.Write([]byte{'\n'}); err != nil {
+				t.Fatal(err)
+			}
+			if proto == "3" {
+				sub.expectRead(status("PONG"))
+			} else {
+				sub.expectRead([]any{"pong", ""})
+			}
+		})
+	}
+}
+
 func TestSubscriberIgnoresIdleTimeout(t *testing.T) {
 	srv, db, addr := startServerWith(t, t.TempDir(), Config{Timeout: 100 * time.Millisecond})
 	defer stopServer(t, srv, db)

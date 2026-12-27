@@ -3,11 +3,14 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/acneism/casketdb/internal/bitcask"
 	"github.com/acneism/casketdb/internal/resp"
 )
 
@@ -23,11 +26,110 @@ func batchReplies(t *testing.T, s *Server, proto int, args ...[]string) *testCon
 	var buf bytes.Buffer
 	w := resp.NewWriter(&buf)
 	w.Proto = proto
-	s.runBatch(&client{w: w}, batch)
+	s.runBatch(&client{w: w, user: s.autoUser()}, batch)
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	return &testConn{t: t, r: bufio.NewReader(&buf)}
+}
+
+func TestBatchACLChange(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	admin := dial(t, addr)
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "on", "nopass", "~*", "+@all")
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	var buf bytes.Buffer
+	c := &client{conn: conn, w: resp.NewWriter(&buf), user: srv.users.get("app")}
+	collect := func(keys ...string) []queued {
+		t.Helper()
+		var batch []queued
+		for _, key := range keys {
+			args := [][]byte{[]byte("MSET"), []byte(key), []byte("v")}
+			cmd, ok := srv.batchable(c, args)
+			if !ok {
+				t.Fatal("expected MSET to be batchable")
+			}
+			batch = append(batch, queued{cmd: cmd, args: args})
+		}
+		return batch
+	}
+	batch := collect("a", "b", "c")
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "resetkeys", "~b")
+	srv.runBatch(c, batch)
+	if err := c.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	r := testConn{t: t, r: bufio.NewReader(&buf)}
+	r.expectRead(errReply("NOPERM No permissions to access a key"))
+	r.expectRead(status("OK"))
+	r.expectRead(errReply("NOPERM No permissions to access a key"))
+	admin.expect([]any{nil, "v", nil}, "MGET", "a", "b", "c")
+	admin.expect(status("OK"), "ACL", "SETUSER", "app", "~*")
+	batch = collect("d", "e")
+	admin.expect(int64(1), "ACL", "DELUSER", "app")
+	srv.runBatch(c, batch)
+	if err := c.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.quit || buf.Len() != 0 || r.r.Buffered() != 0 {
+		t.Fatal("deleted user was not disconnected before the batch")
+	}
+	admin.expect(int64(0), "EXISTS", "d", "e")
+}
+
+func TestBatchACLChangeBeforeExecution(t *testing.T) {
+	locked, resume := make(chan struct{}), make(chan struct{})
+	var pause atomic.Bool
+	opts := bitcask.DefaultOptions()
+	opts.MergeInterval, opts.ExpireInterval = 0, 0
+	opts.Now = func() time.Time {
+		if pause.Swap(false) {
+			close(locked)
+			<-resume
+		}
+		return testClock.Now()
+	}
+	db, err := bitcask.Open(t.TempDir(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(db, Config{})
+	defer stopServer(t, srv, db)
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	var buf bytes.Buffer
+	c := &client{conn: conn, w: resp.NewWriter(&buf), user: srv.autoUser()}
+	batch := []queued{
+		{cmd: commands["set"], args: [][]byte{[]byte("SET"), []byte("k"), []byte("10")}},
+		{cmd: commands["incr"], args: [][]byte{[]byte("INCR"), []byte("k")}},
+	}
+	pause.Store(true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.runBatch(c, batch)
+	}()
+	select {
+	case <-locked:
+	case <-done:
+		t.Fatal("batch did not enter a transaction")
+	}
+	msg := srv.users.setUser("default", []string{"-set"})
+	close(resume)
+	<-done
+	if msg != "" {
+		t.Fatal(msg)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	r := testConn{t: t, r: bufio.NewReader(&buf)}
+	r.expectRead(errReply("NOPERM User default has no permissions to run the 'set' command"))
+	r.expectRead(int64(1))
 }
 
 func TestCollectionBatch(t *testing.T) {
@@ -87,6 +189,50 @@ func TestCollectionBatch(t *testing.T) {
 	}
 	r.expectRead(nil)
 	c.expect(int64(0), "EXISTS", "s", "z")
+}
+
+func TestPipelineFlushBeforePartialCommand(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	get := encode("GET", "k")
+	for _, tt := range []struct {
+		cmd  string
+		want status
+	}{{encode("SET", "k", "v"), "OK"}, {encode("PING"), "PONG"}} {
+		if _, err := c.conn.Write([]byte(tt.cmd + get[:len(get)-1])); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		c.expectRead(tt.want)
+		if _, err := c.conn.Write([]byte{'\n'}); err != nil {
+			t.Fatal(err)
+		}
+		c.expectRead("v")
+	}
+}
+
+func TestBatchMSet(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	c.expect(status("OK"), "SET", "a", "ttl", "PX", "500")
+	r := batchReplies(t, srv, 2, []string{"MSET", "a", "1", "b", "2", "a", "3"}, []string{"MSET", "b", "4"})
+	r.expectRead(status("OK"))
+	r.expectRead(status("OK"))
+	c.expect(strs("3", "4"), "MGET", "a", "b")
+	c.expect(int64(-1), "PTTL", "a")
+	r = batchReplies(t, srv, 2, []string{"MSET", "a", "wrong", "b"}, []string{"MSET", "b", "5"})
+	r.expectRead(errReply("ERR wrong number of arguments for 'mset' command"))
+	r.expectRead(status("OK"))
+	c.expect(strs("3", "5"), "MGET", "a", "b")
+	r = batchReplies(t, srv, 2, []string{"MSET", "a", "6", "b", "7"}, []string{"INCR", "a"}, []string{"MSETNX", "a", "8", "c", "9"})
+	r.expectRead(status("OK"))
+	r.expectRead(int64(7))
+	r.expectRead(int64(0))
+	c.expect([]any{"7", "7", nil}, "MGET", "a", "b", "c")
 }
 
 func TestBatchFallback(t *testing.T) {

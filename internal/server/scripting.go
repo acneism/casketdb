@@ -37,8 +37,8 @@ var scriptingCommands = map[string]command{
 var scriptConnCommands = map[string]bool{"select": true, "command": true, "pubsub": true, "publish": true, "spublish": true}
 
 func (s *Server) bind(c *client, cmd command) command {
-	if cmd.script != nil {
-		cmd.tx = func(tx *bitcask.Tx, args [][]byte) (reply, error) { return cmd.script(s, c, tx, args) }
+	if script := cmd.script; script != nil {
+		cmd.tx = func(tx *bitcask.Tx, args [][]byte) (reply, error) { return script(s, c, tx, args) }
 	}
 	return cmd
 }

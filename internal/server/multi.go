@@ -15,9 +15,13 @@ type queued struct {
 	args [][]byte
 }
 
-var okCommand = command{arity: 1, kind: kindPure, tx: func(*bitcask.Tx, [][]byte) (reply, error) {
-	return okReply, nil
-}}
+const execACLChanged = "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. " +
+	"This command is no longer allowed for the following reason: "
+
+type execDenial struct {
+	index          int
+	reason, object string
+}
 
 func runQueue(tx *bitcask.Tx, queue []queued) (arrayReply, error) {
 	results := make(arrayReply, 0, len(queue))
@@ -33,6 +37,7 @@ func runQueue(tx *bitcask.Tx, queue []queued) (arrayReply, error) {
 
 func (c *client) resetMulti() {
 	c.multi, c.dirty, c.queue, c.watched = false, false, nil, nil
+	c.multiCaching = 0
 }
 
 func cmdMulti(s *Server, c *client, args [][]byte) reply {
@@ -75,7 +80,9 @@ func cmdWatch(s *Server, c *client, args [][]byte) reply {
 
 func cmdUnwatch(s *Server, c *client, args [][]byte) reply {
 	if c.multi {
-		c.queue = append(c.queue, queued{cmd: okCommand, args: args})
+		cmd := commands["unwatch"]
+		cmd.tx = func(*bitcask.Tx, [][]byte) (reply, error) { return okReply, nil }
+		c.queue = append(c.queue, queued{cmd: cmd, args: args})
 		return statusReply("QUEUED")
 	}
 	c.watched = nil
@@ -86,15 +93,11 @@ func cmdExec(s *Server, c *client, args [][]byte) reply {
 	if !c.multi {
 		return errorReply("ERR EXEC without MULTI")
 	}
-	queue, watched, dirty := c.queue, c.watched, c.dirty
+	queue, watched, dirty, caching := c.queue, c.watched, c.dirty, c.multiCaching
 	c.resetMulti()
 	if dirty {
 		return errorReply("EXECABORT Transaction discarded because of previous errors.")
 	}
-	for _, q := range queue {
-		s.trackRead(c, q.cmd, q.args, c.multiCaching)
-	}
-	c.multiCaching = 0
 	var keys []string
 	writes, global := false, false
 	for _, q := range queue {
@@ -110,6 +113,7 @@ func cmdExec(s *Server, c *client, args [][]byte) reply {
 		scope = bitcask.All()
 	}
 	var results arrayReply
+	var revoked []execDenial
 	aborted := false
 	run := func(tx *bitcask.Tx) error {
 		for key, v := range watched {
@@ -118,9 +122,31 @@ func cmdExec(s *Server, c *client, args [][]byte) reply {
 				return nil
 			}
 		}
-		var err error
-		results, err = runQueue(tx, queue)
-		return err
+		results = make(arrayReply, len(queue))
+		revoked = revoked[:0]
+		for i := range queue {
+			q := &queue[i]
+			if reason, object := c.user.perms.Load().denied(q.cmd, q.args); reason != "" {
+				revoked = append(revoked, execDenial{i, reason, object})
+				continue
+			}
+			r, err := q.cmd.tx(tx, q.args)
+			if err != nil {
+				return err
+			}
+			results[i] = r
+		}
+		if err := tx.Err(); err != nil {
+			return err
+		}
+		if s.tracking.active.Load() != 0 {
+			for i, r := range results {
+				if r != nil {
+					s.trackRead(c, queue[i].cmd, queue[i].args, caching)
+				}
+			}
+		}
+		return nil
 	}
 	var err error
 	if writes {
@@ -134,6 +160,14 @@ func cmdExec(s *Server, c *client, args [][]byte) reply {
 	case aborted:
 		return nullArrayReply{}
 	}
-	s.processed.Add(int64(len(queue)))
+	for _, d := range revoked {
+		s.aclLog.add(d.reason, d.object, c.user.name, "multi", c)
+		if d.reason == "command" {
+			results[d.index] = errorReply(execACLChanged + "no permission to execute the command or subcommand")
+		} else {
+			results[d.index] = errorReply(execACLChanged + "no permission to touch the specified keys")
+		}
+	}
+	s.processed.Add(int64(len(queue) - len(revoked)))
 	return results
 }

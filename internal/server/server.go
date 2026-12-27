@@ -299,19 +299,21 @@ func (s *Server) serveClient(c *client) {
 			c.w.Flush()
 			return
 		}
+		ready := c.r.Ready()
 		cmd, ok := s.batchable(c, args)
 		if ok {
 			batch = append(batch, queued{cmd: cmd, args: args})
-			if c.r.Ready() {
+			if ready {
 				continue
 			}
 		}
 		s.runBatch(c, batch)
+		clear(batch)
 		batch = batch[:0]
-		if !ok && len(args) > 0 {
+		if !ok && !c.quit && len(args) > 0 {
 			s.execute(c, args)
 		}
-		if c.quit || c.r.Buffered() == 0 {
+		if c.quit || !ready {
 			if err := c.w.Flush(); err != nil {
 				return
 			}
@@ -320,8 +322,12 @@ func (s *Server) serveClient(c *client) {
 	}
 }
 
+func (c *client) canBatch() bool {
+	return !c.multi && c.user != nil && c.user.perms.Load().all && (c.w.Proto != 2 || !c.subscribed())
+}
+
 func (s *Server) batchable(c *client, args [][]byte) (command, bool) {
-	if len(args) == 0 || c.multi || c.user == nil || !c.user.perms.Load().all {
+	if len(args) == 0 || !c.canBatch() {
 		return command{}, false
 	}
 	cmd, ok := lookup(args[0])
@@ -331,12 +337,23 @@ func (s *Server) batchable(c *client, args [][]byte) (command, bool) {
 	return s.bind(c, cmd), true
 }
 
+var errBatchACLChanged = errors.New("batch permissions changed")
+
+func (s *Server) executeIndividually(c *client, batch []queued) {
+	for i := range batch {
+		s.execute(c, batch[i].args)
+		if c.quit {
+			return
+		}
+	}
+}
+
 func (s *Server) runBatch(c *client, batch []queued) {
-	switch len(batch) {
-	case 0:
+	if len(batch) == 0 {
 		return
-	case 1:
-		s.execute(c, batch[0].args)
+	}
+	if len(batch) == 1 || !c.canBatch() {
+		s.executeIndividually(c, batch)
 		return
 	}
 	defer s.recoverCommand(c, batch[0].args[0])
@@ -345,9 +362,16 @@ func (s *Server) runBatch(c *client, batch []queued) {
 	var replies arrayReply
 	start := s.clock()
 	err := s.update(scope, func(tx *bitcask.Tx) (err error) {
+		if !c.user.perms.Load().all {
+			return errBatchACLChanged
+		}
 		replies, err = run(tx, batch)
 		return err
 	})
+	if errors.Is(err, errBatchACLChanged) {
+		s.executeIndividually(c, batch)
+		return
+	}
 	s.observe(start, len(batch))
 	s.processed.Add(int64(len(batch)))
 	for i := range batch {
