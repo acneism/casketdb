@@ -191,6 +191,89 @@ func TestCrossLogCommitInOneLogIsEnoughAndRepaired(t *testing.T) {
 	expect(t, db, b, "new")
 }
 
+func TestCrossLogMarkerRotationFailure(t *testing.T) {
+	dir, opts := t.TempDir(), multiOptions(2)
+	opts.MaxFileSize = 1
+	opts.Sync = SyncAlways
+	a, b := keyInLog(2, 0, "a"), keyInLog(2, 1, "b")
+	db := openCleanup(t, dir, opts)
+	g := db.groups[1]
+	blocked := filepath.Join(g.dir, fileName(g.active.id+1, dataExt))
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	failure := db.Update(Keys(a, b), func(tx *Tx) error {
+		tx.Put(a, []byte("new"), 0)
+		tx.Put(b, []byte("new"), 0)
+		return nil
+	})
+	var pathErr *os.PathError
+	if !errors.As(failure, &pathErr) || pathErr.Path != blocked || db.groups[0].seq != 2 || g.seq != 1 {
+		t.Fatalf("expected failed second commit reservation, got %v (%d, %d)", failure, db.groups[0].seq, g.seq)
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); !errors.Is(err, failure) {
+		t.Errorf("sync after failed commit reservation: %v", err)
+	}
+	if err := write(db, "later", []byte("not safe"), 0); !errors.Is(err, failure) {
+		t.Errorf("write after failed commit reservation: %v", err)
+	}
+	if err := db.Close(); !errors.Is(err, failure) {
+		t.Errorf("close after failed commit reservation: %v", err)
+	}
+	db = openCleanup(t, dir, opts)
+	av, hasA := get(t, db, a)
+	bv, hasB := get(t, db, b)
+	if hasA != hasB || hasA && (av != "new" || bv != "new") {
+		t.Fatalf("partial commit after restart: %q, %q", av, bv)
+	}
+	if _, ok := get(t, db, "later"); ok {
+		t.Fatal("accepted a write while commit was unresolved")
+	}
+}
+
+func TestCrossLogIOFailure(t *testing.T) {
+	for _, phase := range []string{"write", "sync"} {
+		t.Run(phase, func(t *testing.T) {
+			dir, opts := t.TempDir(), multiOptions(2)
+			opts.Sync = SyncAlways
+			a, b := keyInLog(2, 0, "a"), keyInLog(2, 1, "b")
+			db := openCleanup(t, dir, opts)
+			putPair(t, db, a, "old", b, "old")
+			g := db.groups[1]
+			if phase == "sync" {
+				db.SetSync(SyncNo)
+				put(t, db, b, "written", 0)
+			}
+			if err := g.active.f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var failure error
+			if phase == "sync" {
+				failure = db.Sync()
+			} else {
+				failure = db.Update(Keys(a, b), func(tx *Tx) error {
+					tx.Put(a, []byte("new"), 0)
+					tx.Put(b, []byte("new"), 0)
+					return nil
+				})
+			}
+			if failure == nil || !errors.Is(db.Sync(), failure) || !errors.Is(db.Close(), failure) {
+				t.Fatalf("missing sticky %s error: %v", phase, failure)
+			}
+			db = openCleanup(t, dir, opts)
+			expect(t, db, a, "old")
+			if phase == "write" {
+				expect(t, db, b, "old")
+			} else {
+				expect(t, db, b, "written")
+			}
+		})
+	}
+}
+
 func TestLogCountIsPersisted(t *testing.T) {
 	dir := t.TempDir()
 	db := mustOpen(t, dir, multiOptions(4))

@@ -24,7 +24,7 @@ In a cluster, durability of acknowledged writes comes from the Raft log, which i
 
 A batch in one log is atomic: a batch cut off by a crash is dropped on the next start. A batch that touches keys in several logs uses two-phase commit: its parts are written to every log first, then a commit record to each. It updates the index only after both phases finish, while it still holds its shard locks. Readers cannot see a half-committed batch. A pipeline of commands that each touch one key, such as SET or LPUSH, is the exception. Its parts in different logs commit on their own, as separate commands would, so a crash can keep some of its commands and lose others. MULTI/EXEC and commands with several keys stay atomic after a process crash. To keep that guarantee across a power loss, use `appendfsync always`; see [crash recovery](#crash-recovery).
 
-A data log write or fsync failure is sticky. The database rejects further writes and reports the original failure on `SAVE` and shutdown even with an empty queue. It still closes files and releases locks. Do not rely on the page cache after a failed fsync; fix the disk, restart and check recovery before resuming writes.
+A data log write, fsync or file rotation failure is sticky. The database rejects further writes and reports the original failure on `SAVE` and shutdown even with an empty queue. It still closes files and releases locks. A rotation can fail while reserving a commit record after another log has already received one. An error is not proof of rollback. Fix the disk, restart and check the recovered state before retrying a non-idempotent command. Do not rely on the page cache after a failed fsync.
 
 ## Crash recovery
 

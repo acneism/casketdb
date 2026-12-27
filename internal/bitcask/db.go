@@ -45,9 +45,10 @@ type DB struct {
 	kd     *keydir
 	groups []*logGroup
 
-	txGate sync.RWMutex
-	txBase uint64
-	txSeq  atomic.Uint64
+	wideLocks sync.Mutex
+	txGate    sync.RWMutex
+	txBase    uint64
+	txSeq     atomic.Uint64
 
 	failed      atomic.Pointer[error]
 	closed      atomic.Bool

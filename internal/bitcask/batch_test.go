@@ -67,6 +67,89 @@ func TestBatchShardScope(t *testing.T) {
 	}
 }
 
+func TestWideWritesUnderContention(t *testing.T) {
+	opts := multiOptions(4)
+	opts.MaxFileSize = 4 << 20
+	db := openCleanup(t, t.TempDir(), opts)
+	keys := make([]string, 256)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("wide:%d", i)
+	}
+	reversed := slices.Clone(keys)
+	slices.Reverse(reversed)
+	inParallel(t, 8, func(worker int) error {
+		order := keys
+		if worker%2 == 1 {
+			order = reversed
+		}
+		if worker < 2 {
+			order = order[:2]
+		}
+		for range 12 {
+			if err := db.Update(Keys(order...), func(tx *Tx) error {
+				if len(order) > 2 && len(tx.shards) < numShards/8 {
+					return fmt.Errorf("expected a wide write, got %d shards", len(tx.shards))
+				}
+				for _, k := range order {
+					if err := increment(tx, k); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	for i, k := range keys {
+		want := "72"
+		if i < 2 || i >= len(keys)-2 {
+			want = "84"
+		}
+		expect(t, db, k, want)
+	}
+}
+
+func TestMemberValidationReadError(t *testing.T) {
+	for _, propose := range []bool{false, true} {
+		t.Run(fmt.Sprint("propose=", propose), func(t *testing.T) {
+			db := openCleanup(t, t.TempDir(), testOptions())
+			scope := Keys("a", "b", "marker")
+			if err := db.Update(scope, func(tx *Tx) error {
+				tx.PutKind("a", Table|4, tableValue(1), 0)
+				tx.PutKind("b", Table|4, tableValue(2), 0)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			blocks := *db.groups[0].active.mem.Load()
+			off := db.kd.shard("a").m["a"].offset
+			stage := func(tx *Tx) error {
+				tx.PutMember("a", "x", []byte("1"))
+				tx.PutMember("b", "x", []byte("2"))
+				tx.Put("marker", []byte("must not commit"), 0)
+				blocks[0][off] ^= 1
+				return nil
+			}
+			var err error
+			published := false
+			if propose {
+				_, err = db.Propose(scope, 1, stage, func([]Op) (uint64, error) {
+					published = true
+					return 1, nil
+				})
+			} else {
+				err = db.Update(scope, stage)
+			}
+			blocks[0][off] ^= 1
+			if !errors.Is(err, ErrCorrupt) || published || db.Len() != 2 || len(members(t, db, "b")) != 0 {
+				t.Fatalf("validation: %v, published=%v, keys=%d", err, published, db.Len())
+			}
+		})
+	}
+}
+
 func TestCrossLogMemberRecovery(t *testing.T) {
 	for _, crash := range []bool{false, true} {
 		t.Run(fmt.Sprint("cut=", crash), func(t *testing.T) {
@@ -106,6 +189,66 @@ func TestCrossLogMemberRecovery(t *testing.T) {
 				if got := members(t, db, key); !maps.Equal(got, want) {
 					t.Errorf("%s after restart: %v, want %v", key, got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestIndexedBatchRecovery(t *testing.T) {
+	for _, cut := range []bool{false, true} {
+		t.Run(fmt.Sprint("cut=", cut), func(t *testing.T) {
+			dir, opts := t.TempDir(), multiOptions(4)
+			db := mustOpen(t, dir, opts)
+			key := keyInLog(4, 0, "set")
+			other := keyInLog(4, 1, "other")
+			put(t, db, other, "old", 0)
+			want := make(map[string]string)
+			err := db.Update(All(), func(tx *Tx) error {
+				tx.PutKind(key, Table|Ordered|3, tableValue(1), 0)
+				for i := range 40 {
+					m := fmt.Sprint(i)
+					tx.Put(m, []byte("old"), 0)
+					tx.PutMember(key, m, []byte("old"))
+				}
+				for i := range 40 {
+					m := fmt.Sprint(i)
+					tx.Put(m, []byte(m), 0)
+					if i%3 == 0 {
+						if !tx.DeleteMember(key, m) {
+							t.Fatalf("staged member %q not found", m)
+						}
+						continue
+					}
+					tx.PutMember(key, m, []byte(m))
+					want[m] = m
+				}
+				tx.Put(other, []byte("new"), 0)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustClose(t, db)
+			if cut {
+				for log := range 4 {
+					cutTail(t, lastFileOfLog(t, dir, log), commitSize)
+				}
+				cutTail(t, lastFileOfLog(t, dir, 0), 1)
+			}
+			db = openCleanup(t, dir, opts)
+			if cut {
+				expect(t, db, other, "old")
+				if db.Len() != 1 {
+					t.Fatalf("partial batch survived: %d keys", db.Len())
+				}
+				return
+			}
+			expect(t, db, other, "new")
+			for i := range 40 {
+				expect(t, db, fmt.Sprint(i), fmt.Sprint(i))
+			}
+			if got := members(t, db, key); !maps.Equal(got, want) {
+				t.Fatalf("members after restart: %v, want %v", got, want)
 			}
 		})
 	}

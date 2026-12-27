@@ -27,9 +27,19 @@ A data command, a batch of pipelined writes or an EXEC runs in one transaction. 
 - `All()` locks every shard;
 - `Shardwise()` is read-only and locks one shard at a time, for KEYS, SCAN and DBSIZE outside MULTI.
 
-Touching an unlocked shard fails with `ErrNotLocked`; the server retries with `All()`. A transaction tries the locks of its shards in ascending order without waiting. If a shard is busy, it releases the shards it holds, waits for that one, and tries the rest again. This keeps transactions from queueing behind one another in long chains. After four such rounds it locks the shards in ascending order and waits, which cannot deadlock. The server takes a command's keys from its key specification, as Redis does: first, last and step (GET is 1,1,1; MGET is 1,−1,1; MSET is 1,−1,2). EXEC locks the union of the queued keys and the watched keys.
+Touching an unlocked shard fails with `ErrNotLocked`; the server retries with `All()`. The server takes a command's keys from its key specification, as Redis does: first, last and step (GET is 1,1,1; MGET is 1,−1,1; MSET is 1,−1,2). EXEC locks the union of the queued keys and the watched keys.
 
-Lock order: log `mergeMu` → shards → `txGate` → log `logMu` → `filesMu` → `wmu`; the queue mutex and the overlay are leaves.
+For a `Keys` scope, ordinary transactions try the locks in ascending order without waiting. On contention they release the locks, wait for the busy shard and try the rest again. After four attempts they acquire the locks in ascending order with blocking calls. A write naming at least 128 distinct shards instead takes `wideLocks` before the first shard, acquires all its shard locks in order and releases `wideLocks` immediately. This limits contention between overlapping wide writes without serializing their execution. `All()` locks in order without this admission step.
+
+Lock order: log `mergeMu` → optional `wideLocks` → shards → `txGate` → log `logMu` → `filesMu` → `wmu`; the queue mutex and the overlay are leaves.
+
+Staged key and member changes are separate lists in first-touch order. A repeated write replaces the operation in its slot. Small lists use a linear search; an index map is built above 16 entries or for a larger reservation. Before publication or commit the engine removes changes from obsolete collection generations. A failed generation read aborts the transaction. Log batches reference list positions and encoded offsets, not a second copy of the operation map.
+
+An EXEC checks WATCH under the transaction locks, then checks each queued command and its keys against the user's current ACLs before calling its handler. It registers only permitted reads for client tracking, while the locks are still held. If a script requires a retry with all shards locked, the server discards the first attempt's queued-command denials instead of logging them twice.
+
+## Pipelined commands
+
+The RESP reader checks whether another whole command is buffered before the connection reads again. A partial command does not delay a previous reply. For arrays of up to 32 arguments it remembers the validated offsets, then copies argument data before consuming the buffer. Unauthenticated requests always go through the stricter streaming checks. RESP2 subscribers cannot batch writes. RESP3 subscribers can. A write batch requires unrestricted command and key access, checked while collecting the batch and again before executing it under the shard locks. If that access is lost, the server releases any locks and dispatches each command normally, in order. A batch of valid `MSET` commands uses its extracted keys in argument order. Mixed batches and invalid pairs use the usual handlers.
 
 ## Logs and group commit
 
@@ -43,7 +53,11 @@ Without Raft, a pipelined batch of single-key writes other than scripts skips th
 
 ## Reads
 
-Sealed data files are memory-mapped read-only. The mapping is created on load, on rotation and after a merge, and removed under the exclusive `filesMu` before a file is closed. The active file cannot be mapped on Windows, because a read-only mapping cannot be larger than the file, so the group-commit leader keeps a copy of it in memory: every write goes to the file and to a byte slice, and readers load the slice atomically. The CRC of a record is checked on every read. If mapping fails, reads fall back to `ReadAt`.
+Sealed data files are memory-mapped read-only. The mapping is created on load, on rotation and after a merge, and removed under the exclusive `filesMu` before a file is closed. The active file grows and cannot use a fixed read-only mapping on Windows. The group-commit leader mirrors successful writes in 64 KiB blocks. It publishes the block directory before advancing the atomic written boundary. Older bytes are never overwritten. Readers check the boundary first, copy a value out of a shared block or mapping, and assemble a private record for a read crossing blocks. If no mirror or mapping is available, reads fall back to `ReadAt`. Every data-file read verifies the record CRC, lengths and key.
+
+Large lists group 16 consecutive positions into a page of record locations with a 16-bit occupancy mask. Empty pages are removed. The on-disk member name is still the eight-byte big-endian position. See [ADR 16](adr/0016-list-position-index.md).
+
+When an unordered member map or list page map that held at least 4,096 entries shrinks to one sixteenth of its high-water mark, it is copied into a smaller map. This trades an occasional scan under the shard lock for less retained space and shorter random-member scans after many deletions.
 
 ## Expiry
 
@@ -121,7 +135,7 @@ A record in a `.data` file is a 21-byte header, then the key and the value. Inte
 
 A batch in one log is a run of records where every record except the last has the "batch continues" flag. An index mark is a record with flag 32, an empty key and the 8-byte index as its value. A record with flag 64 holds a value that is not a string: the first byte of the value is its type, numbered as in Redis (1 list, 2 set, 3 sorted set, 4 hash, 6 stream), and the rest is the encoded collection. A string has neither the flag nor the byte. A hash is its fields in the order they were added, each as the field's length (uvarint), the field, the value's length (uvarint) and the value.
 
-A large collection keeps each member in a record of its own, with flag 128. Its key is the collection key's length (uvarint), the collection key, an 8-byte generation and the member; its value is the member's value. The type byte of the collection key's own record then has its high bit set, and that record's value starts with the same generation. Members whose generation differs from their key's current record are left over from an earlier collection under the key: the loader skips them and merge drops them. See [ADR 11](adr/0011-collection-members.md). See [ADR 10](adr/0010-value-types.md). Bit 0x40 of the type byte marks a collection whose members are also kept in order of their values, in a skiplist in memory; the loader reads their values to build it. See [ADR 12](adr/0012-ordered-members.md).
+A large collection keeps each member in a record of its own, with flag 128. Its key is the collection key's length (uvarint), the collection key, an 8-byte generation and the member; its value is the member's value. The type byte of the collection key's own record then has its high bit set, and that record's value starts with the same generation. Members whose generation differs from their key's current record are left over from an earlier collection under the key: the loader skips them and merge drops them. See [ADR 11](adr/0011-collection-members.md). See [ADR 10](adr/0010-value-types.md). Bit 0x40 marks an ordered collection. The loader rebuilds a counted B+ tree from the member records, reading their values unless bit 0x20 selects ordering by member alone. The tree is never serialized. See [ADR 15](adr/0015-paged-order-index.md).
 
 A record in a `.hint` file is crc (4) + expireAt (8) + offset (8) + keyLen (4) + valueLen (4) + key; the high bit of keyLen marks a collection member. Hint files let the loader build the key index without reading values; only merge writes them. A hint must cover its data file contiguously. Each key, including the owner of a member record, must hash to the log being loaded so that parallel loaders never update the same shard.
 

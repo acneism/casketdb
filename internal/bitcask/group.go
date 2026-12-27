@@ -137,7 +137,7 @@ func (g *logGroup) rotateLocked(id uint32) error {
 	}
 	prev := g.active
 	if err := g.newActive(id); err != nil {
-		return err
+		return g.db.fail(err)
 	}
 	g.filesMu.Lock()
 	prev.seal()
@@ -281,13 +281,13 @@ func (g *logGroup) readMember(s *shard, r memberRef, e entry) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: log %d has no data file %d", ErrCorrupt, g.id, e.fileID)
 	}
-	key := r.recordKey()
-	if e.offset+recordSize(len(key), int(e.valueSize)) > df.written.Load() {
+	if e.offset+recordSize(r.keyLen(), int(e.valueSize)) > df.written.Load() {
 		if o, ok := s.getMemberOverlay(r, e.fileID, e.offset); ok {
 			return bytes.Clone(o.value), nil
 		}
 	}
-	v, _, err := df.read(e.offset, key, e.valueSize)
+	var buf [128]byte
+	v, _, err := df.read(e.offset, r.appendKey(buf[:0]), e.valueSize)
 	return v, err
 }
 
@@ -303,7 +303,7 @@ func (g *logGroup) readEntry(s *shard, key string, e entry) ([]byte, Kind, error
 			return bytes.Clone(o.value), o.kind, nil
 		}
 	}
-	return df.read(e.offset, key, e.valueSize)
+	return df.read(e.offset, []byte(key), e.valueSize)
 }
 
 func (g *logGroup) sync() error {

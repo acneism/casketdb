@@ -112,7 +112,7 @@ func (st *loadState) attachMembers() error {
 			}
 			value = v
 		}
-		s.setMember(r, e, value)
+		s.setMember(r, e, 0, value)
 	}
 	st.members, st.touchedMembers = nil, nil
 	return nil

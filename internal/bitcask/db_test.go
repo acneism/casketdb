@@ -711,7 +711,7 @@ func TestRejectRecordsInWrongLog(t *testing.T) {
 	member := memberRef{key: key, gen: 1, member: "m"}
 	for name, data := range map[string][]byte{
 		"record": appendRecord(nil, 0, 0, key, 0, nil),
-		"member": appendRecord(nil, flagMember, 0, member.recordKey(), 0, nil),
+		"member": appendMemberRecord(nil, 0, member, nil),
 		"part":   appendRecord(appendTxHeader(nil, 1, 2), 0, 0, key, 0, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1475,6 +1475,47 @@ func TestAppliedBatchClearsOldMemberProposals(t *testing.T) {
 	}
 }
 
+func TestSparseMemberTable(t *testing.T) {
+	dir, opts := t.TempDir(), testOptions()
+	opts.MaxFileSize = 4 << 20
+	db := mustOpen(t, dir, opts)
+	const total, kept = 4096, 256
+	if err := db.Update(Keys("h"), func(tx *Tx) error {
+		tx.PutKind("h", Table|4, tableValue(1), 0)
+		for i := range total {
+			tx.PutMember("h", fmt.Sprint(i), fmt.Append(nil, i))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(Keys("h"), func(tx *Tx) error {
+		for i := kept; i < total; i++ {
+			if !tx.DeleteMember("h", fmt.Sprint(i)) {
+				t.Fatalf("missing member %d", i)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if peak := db.kd.shard("h").tables["h"].peak; peak != kept {
+		t.Fatalf("peak after compaction = %d, want %d", peak, kept)
+	}
+	want := make(map[string]string)
+	for i := range kept {
+		want[fmt.Sprint(i)] = fmt.Sprint(i)
+	}
+	if got := members(t, db, "h"); !maps.Equal(got, want) {
+		t.Fatal("member table changed during compaction")
+	}
+	mustClose(t, db)
+	db = openCleanup(t, dir, opts)
+	if got := members(t, db, "h"); !maps.Equal(got, want) {
+		t.Fatal("member table changed on restart")
+	}
+}
+
 func TestRandomMember(t *testing.T) {
 	db := mustOpen(t, t.TempDir(), testOptions())
 	defer mustClose(t, db)
@@ -1691,6 +1732,72 @@ func runModel(t *testing.T, o Options) {
 	}
 }
 
+func TestConcurrentMirrorGrowth(t *testing.T) {
+	opts := testOptions()
+	opts.MaxFileSize = 2 << 20
+	db := openCleanup(t, t.TempDir(), opts)
+	inParallel(t, 4, func(worker int) error {
+		key := fmt.Sprint(worker)
+		for i := range 96 {
+			value := bytes.Repeat([]byte{byte(worker), byte(i)}, 4097+i)
+			if err := write(db, key, value, 0); err != nil {
+				return err
+			}
+			if err := db.View(Keys(key), func(tx *Tx) error {
+				got, ok, err := tx.Get(key)
+				if err != nil || !ok || !bytes.Equal(got, value) {
+					return fmt.Errorf("key %s at %d: %d bytes, ok=%v, err=%v", key, i, len(got), ok, err)
+				}
+				clear(got)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func TestMirrorBlockBoundaries(t *testing.T) {
+	dir, opts := t.TempDir(), testOptions()
+	opts.MaxFileSize = 8 * mirrorBlockSize
+	db := mustOpen(t, dir, opts)
+	prefix := strings.Repeat("a", mirrorBlockSize-headerSize-len("first")-1)
+	large := strings.Repeat("b", 2*mirrorBlockSize+23)
+	put(t, db, "first", prefix, 0)
+	put(t, db, "second", large, 0)
+	check := func(db *DB) {
+		t.Helper()
+		expect(t, db, "first", prefix)
+		expect(t, db, "second", large)
+		if err := db.View(Keys("first", "second"), func(tx *Tx) error {
+			for _, k := range []string{"first", "second"} {
+				v, ok, err := tx.Get(k)
+				if !ok || err != nil {
+					t.Fatalf("read %s: %v, %v", k, ok, err)
+				}
+				clear(v)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, db, "first", prefix)
+		expect(t, db, "second", large)
+	}
+	check(db)
+	mustClose(t, db)
+	db = mustOpen(t, dir, opts)
+	check(db)
+	put(t, db, "second", large+"torn", 0)
+	mustClose(t, db)
+	cutTail(t, lastFileOfLog(t, dir, 0), 1)
+	db = openCleanup(t, dir, opts)
+	check(db)
+	put(t, db, "third", large, 0)
+	expect(t, db, "third", large)
+}
+
 func TestReadsServedFromMemory(t *testing.T) {
 	dir := t.TempDir()
 	db := mustOpen(t, dir, testOptions())
@@ -1708,7 +1815,7 @@ func TestReadsServedFromMemory(t *testing.T) {
 		sealed := 0
 		for _, df := range g.files {
 			if df == active {
-				if p := df.mem.Load(); p == nil || int64(len(*p)) != df.written.Load() {
+				if p := df.mem.Load(); p == nil || int64(len(*p)) != (df.written.Load()+mirrorBlockSize-1)/mirrorBlockSize {
 					t.Fatalf("active file %d is not mirrored in memory", df.id)
 				}
 				continue

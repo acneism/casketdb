@@ -3,8 +3,8 @@ Copyright 2026 The CasketDB authors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The skiplist in internal/bitcask/skiplist.go, the sparse HyperLogLog update
-and estimator in internal/server/hyperloglog.go, and the geohash encoding,
+The original sorted-set skiplist (since replaced by a B+ tree), the sparse
+HyperLogLog update and estimator in internal/server/hyperloglog.go, and the geohash encoding,
 search areas and GEO commands in internal/server/geo.go follow the algorithms
 of Redis 7.2 (src/t_zset.c, src/hyperloglog.c, src/geohash.c,
 src/geohash_helper.c and src/geo.c), which are distributed under the

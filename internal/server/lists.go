@@ -69,12 +69,6 @@ func openList(tx *bitcask.Tx, key []byte) (*listView, reply, error) {
 	return l, nil, nil
 }
 
-func seqKey(i int64) string {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], uint64(i))
-	return string(b[:])
-}
-
 func (l *listView) len() int64 {
 	if l.table {
 		return l.tail - l.head
@@ -86,7 +80,7 @@ func (l *listView) at(i int64) ([]byte, error) {
 	if !l.table {
 		return l.items[i], nil
 	}
-	v, _, err := l.tx.GetMember(l.key, seqKey(l.head+i))
+	v, _, err := l.tx.GetMember(l.key, bitcask.ListMember(l.head+i))
 	return v, err
 }
 
@@ -127,9 +121,9 @@ func (l *listView) push(left bool, v []byte) {
 	}
 	if left {
 		l.head--
-		l.tx.PutMember(l.key, seqKey(l.head), v)
+		l.tx.PutMember(l.key, bitcask.ListMember(l.head), v)
 	} else {
-		l.tx.PutMember(l.key, seqKey(l.tail), v)
+		l.tx.PutMember(l.key, bitcask.ListMember(l.tail), v)
 		l.tail++
 	}
 }
@@ -149,7 +143,7 @@ func (l *listView) pop(left bool) ([]byte, error) {
 	if left {
 		seq = l.head
 	}
-	member := seqKey(seq)
+	member := bitcask.ListMember(seq)
 	v, _, err := l.tx.GetMember(l.key, member)
 	if err != nil {
 		return nil, err
@@ -166,18 +160,18 @@ func (l *listView) pop(left bool) ([]byte, error) {
 func (l *listView) drop(left bool) {
 	l.dirty = true
 	if left {
-		l.tx.DeleteMember(l.key, seqKey(l.head))
+		l.tx.DeleteMember(l.key, bitcask.ListMember(l.head))
 		l.head++
 	} else {
 		l.tail--
-		l.tx.DeleteMember(l.key, seqKey(l.tail))
+		l.tx.DeleteMember(l.key, bitcask.ListMember(l.tail))
 	}
 }
 
 func (l *listView) set(i int64, v []byte) {
 	l.dirty = true
 	if l.table {
-		l.tx.PutMember(l.key, seqKey(l.head+i), v)
+		l.tx.PutMember(l.key, bitcask.ListMember(l.head+i), v)
 		return
 	}
 	l.items = append([][]byte(nil), l.items...)
@@ -204,7 +198,7 @@ func (l *listView) toTable(items [][]byte) {
 	expireAt, _ := l.tx.ExpireAt(l.key)
 	l.tx.PutKind(l.key, typeList|bitcask.Table, l.meta(), expireAt)
 	for i, v := range items {
-		l.tx.PutMember(l.key, seqKey(int64(i)), v)
+		l.tx.PutMember(l.key, bitcask.ListMember(int64(i)), v)
 	}
 }
 

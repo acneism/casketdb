@@ -18,5 +18,7 @@ Each record explains one decision that shapes CasketDB: the context, what was de
 | [12](0012-ordered-members.md) | An ordered index of members in the engine | 2026-10-03 |
 | [13](0013-lua-scripting.md) | Lua scripting through github.com/acneism/lua | 2026-11-05 |
 | [14](0014-replicated-expiry.md) | Replicating expiry as deletes from the leader | 2026-12-26 |
+| [15](0015-paged-order-index.md) | A paged order index for collection members | 2026-12-27 |
+| [16](0016-list-position-index.md) | Indexing list positions in pages | 2026-12-28 |
 
 A new record gets the next number and the sections Context, Decision and Consequences. A record is not edited when the decision changes: a new record replaces it, and the old one says so on its status line.

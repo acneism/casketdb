@@ -56,10 +56,6 @@ func (r memberRef) appendKey(dst []byte) []byte {
 	return append(dst, r.member...)
 }
 
-func (r memberRef) recordKey() string {
-	return string(r.appendKey(make([]byte, 0, r.keyLen())))
-}
-
 func parseMemberKey(k []byte) (memberRef, bool) {
 	n, w := binary.Uvarint(k)
 	if w <= 0 || n > uint64(len(k)-w) || len(k)-w-int(n) < 8 {

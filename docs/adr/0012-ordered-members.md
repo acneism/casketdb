@@ -1,6 +1,6 @@
 # 12. An ordered index of members in the engine
 
-Status: accepted, 2026-10-03. Extends [ADR 11](0011-collection-members.md) for sorted sets.
+Status: accepted, 2026-10-03. Extends [ADR 11](0011-collection-members.md) for sorted sets. [ADR 15](0015-paged-order-index.md) supersedes the skiplist and transaction view implementation, 2026-12-27.
 
 ## Context
 

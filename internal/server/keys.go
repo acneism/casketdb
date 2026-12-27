@@ -136,7 +136,7 @@ func cmdExists(tx *bitcask.Tx, args [][]byte) (reply, error) {
 
 const (
 	typeString bitcask.Kind = 0
-	typeList   bitcask.Kind = 1
+	typeList   bitcask.Kind = bitcask.ListKind
 	typeSet    bitcask.Kind = 2
 	typeZSet   bitcask.Kind = 3
 	typeHash   bitcask.Kind = 4

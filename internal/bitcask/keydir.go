@@ -2,6 +2,7 @@ package bitcask
 
 import (
 	"bytes"
+	"maps"
 	"sync"
 )
 
@@ -49,16 +50,23 @@ type shard struct {
 
 type table struct {
 	gen      uint64
+	live     int64
 	members  map[string]memberEntry
-	order    *skiplist
+	pages    map[uint64]*listPage
+	order    *orderIndex
+	peak     int
 	byMember bool
 }
 
-type memberEntry struct {
+type memberLocation struct {
 	fileID    uint32
 	valueSize uint32
 	offset    int64
-	node      *skipNode
+}
+
+type memberEntry struct {
+	memberLocation
+	node *orderNode
 }
 
 func (e memberEntry) location() entry {
@@ -74,8 +82,7 @@ func (s *shard) member(r memberRef) (memberEntry, bool) {
 	if t == nil || t.gen != r.gen {
 		return memberEntry{}, false
 	}
-	e, ok := t.members[r.member]
-	return e, ok
+	return t.lookup(r.member)
 }
 
 func (s *shard) ensureTable(key string, gen uint64, kind Kind) *table {
@@ -88,19 +95,18 @@ func (s *shard) ensureTable(key string, gen uint64, kind Kind) *table {
 	}
 	t := &table{gen: gen, members: make(map[string]memberEntry), byMember: kind&ByMember != 0}
 	if kind&Ordered != 0 {
-		t.order = newSkiplist()
+		t.order = new(orderIndex)
+	} else if kind == Table|ListKind {
+		t.pages = make(map[uint64]*listPage)
 	}
 	s.tables[key] = t
 	return t
 }
 
-func (s *shard) setMember(r memberRef, e entry, value []byte) {
-	t := s.ensureTable(r.key, r.gen, 0)
-	old, exists := t.members[r.member]
-	if exists {
-		s.live -= r.size(old)
-	}
-	m := memberEntry{fileID: e.fileID, valueSize: e.valueSize, offset: e.offset, node: old.node}
+func (s *shard) setMember(r memberRef, e entry, kind Kind, value []byte) {
+	t := s.ensureTable(r.key, r.gen, kind)
+	old, exists := t.lookup(r.member)
+	m := memberEntry{memberLocation: memberLocation{e.fileID, e.valueSize, e.offset}, node: old.node}
 	if t.order != nil {
 		if t.byMember {
 			value = nil
@@ -108,12 +114,16 @@ func (s *shard) setMember(r memberRef, e entry, value []byte) {
 		if m.node == nil {
 			m.node = t.order.insert(value, r.member)
 		} else if !bytes.Equal(m.node.value, value) {
-			t.order.delete(m.node.value, r.member)
-			m.node = t.order.insert(value, r.member)
+			t.order.update(m.node, value)
 		}
 	}
-	t.members[r.member] = m
-	s.live += r.size(m)
+	t.store(r.member, m)
+	delta := r.size(m)
+	if exists {
+		delta -= r.size(old)
+	}
+	t.live += delta
+	s.live += delta
 }
 
 func (s *shard) removeMember(r memberRef) {
@@ -122,11 +132,29 @@ func (s *shard) removeMember(r memberRef) {
 		return
 	}
 	t := s.tables[r.key]
-	delete(t.members, r.member)
-	s.live -= r.size(e)
-	if e.node != nil {
+	size := r.size(e)
+	t.live -= size
+	s.live -= size
+	switch {
+	case e.node != nil:
+		delete(t.members, r.member)
 		t.order.delete(e.node.value, r.member)
+	case t.pages != nil && len(r.member) == 8:
+		t.removePosition(r.member)
+	default:
+		t.members, t.peak = deleteSparse(t.members, r.member, t.peak)
 	}
+}
+
+func deleteSparse[K comparable, V any](m map[K]V, key K, peak int) (map[K]V, int) {
+	peak = max(peak, len(m))
+	delete(m, key)
+	if peak < 4096 || len(m) > peak/16 {
+		return m, peak
+	}
+	compact := make(map[K]V, len(m))
+	maps.Copy(compact, m)
+	return compact, len(compact)
 }
 
 func (s *shard) dropTable(key string) {
@@ -134,9 +162,7 @@ func (s *shard) dropTable(key string) {
 	if t == nil {
 		return
 	}
-	for m, e := range t.members {
-		s.live -= memberRef{key, t.gen, m}.size(e)
-	}
+	s.live -= t.live
 	delete(s.tables, key)
 }
 
@@ -146,11 +172,9 @@ func (s *shard) memberAt(r memberRef, fileID uint32, offset int64) bool {
 }
 
 func (s *shard) relocateMember(r memberRef, oldFile uint32, oldOffset int64, newFile uint32, newOffset int64) {
-	if s.memberAt(r, oldFile, oldOffset) {
-		t := s.tables[r.key]
-		e := t.members[r.member]
+	if e, ok := s.member(r); ok && e.fileID == oldFile && e.offset == oldOffset {
 		e.fileID, e.offset = newFile, newOffset
-		t.members[r.member] = e
+		s.tables[r.key].store(r.member, e)
 	}
 }
 

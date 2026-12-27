@@ -15,13 +15,15 @@ import (
 )
 
 const (
-	dataExt       = ".data"
-	hintExt       = ".hint"
-	lockName      = "LOCK"
-	mergeDirName  = "merge"
-	mergedMarker  = "MERGED"
-	mirrorInitial = 64 << 10
+	dataExt         = ".data"
+	hintExt         = ".hint"
+	lockName        = "LOCK"
+	mergeDirName    = "merge"
+	mergedMarker    = "MERGED"
+	mirrorBlockSize = 64 << 10
 )
+
+type mirrorBlocks []*[mirrorBlockSize]byte
 
 type dataFile struct {
 	id      uint32
@@ -31,7 +33,7 @@ type dataFile struct {
 	readers []*os.File
 	next    atomic.Uint32
 	mm      []byte
-	mem     atomic.Pointer[[]byte]
+	mem     atomic.Pointer[mirrorBlocks]
 }
 
 func fileName(id uint32, ext string) string {
@@ -82,28 +84,21 @@ func (df *dataFile) reader() *os.File {
 	return df.readers[df.next.Add(1)%uint32(len(df.readers))]
 }
 
-func (df *dataFile) read(offset int64, key string, valueSize uint32) ([]byte, Kind, error) {
-	n := recordSize(len(key), int(valueSize))
-	end := offset + int64(n)
-	buf := df.cached(end)
-	cached := buf != nil
-	if cached {
-		buf = buf[offset:end]
-	} else {
-		buf = make([]byte, n)
-		if err := readFull(df.reader(), buf, offset); err != nil {
-			return nil, 0, err
-		}
+func (df *dataFile) read(offset int64, key []byte, valueSize uint32) ([]byte, Kind, error) {
+	end := offset + recordSize(len(key), int(valueSize))
+	buf, shared, err := df.recordBytes(offset, end)
+	if err != nil {
+		return nil, 0, err
 	}
 	h := decodeHeader(buf)
 	if h.crc != crc32.Checksum(buf[4:], castagnoli) ||
 		h.keyLen != uint32(len(key)) ||
 		h.valueLen != valueSize ||
-		string(buf[headerSize:headerSize+len(key)]) != key {
+		!bytes.Equal(buf[headerSize:headerSize+len(key)], key) {
 		return nil, 0, fmt.Errorf("%w: %s at offset %d", ErrCorrupt, fileName(df.id, dataExt), offset)
 	}
 	kind, value := splitStored(h.flags, buf[headerSize+len(key):])
-	if cached {
+	if shared {
 		value = bytes.Clone(value)
 	}
 	return value, kind, nil
@@ -154,14 +149,31 @@ func removeFiles(dir string, id uint32) error {
 	return nil
 }
 
-func (df *dataFile) cached(end int64) []byte {
+func (df *dataFile) recordBytes(off, end int64) (buf []byte, shared bool, err error) {
 	if end <= int64(len(df.mm)) {
-		return df.mm
+		return df.mm[off:end], true, nil
 	}
-	if p := df.mem.Load(); p != nil && end <= int64(len(*p)) {
-		return *p
+	if end <= df.written.Load() {
+		if p := df.mem.Load(); p != nil {
+			buf, shared = p.read(off, end)
+			return buf, shared, nil
+		}
 	}
-	return nil
+	buf = make([]byte, end-off)
+	return buf, false, readFull(df.reader(), buf, off)
+}
+
+func (blocks mirrorBlocks) read(off, end int64) ([]byte, bool) {
+	first := blocks[off/mirrorBlockSize][off%mirrorBlockSize:]
+	if n := end - off; n <= int64(len(first)) {
+		return first[:n], true
+	}
+	buf := make([]byte, end-off)
+	n := copy(buf, first)
+	for i := off/mirrorBlockSize + 1; n < len(buf); i++ {
+		n += copy(buf[n:], blocks[i][:])
+	}
+	return buf, false
 }
 
 func (df *dataFile) seal() {
@@ -172,19 +184,38 @@ func (df *dataFile) seal() {
 }
 
 func (df *dataFile) startMirror() error {
-	m := make([]byte, df.size, max(df.size, mirrorInitial))
-	if err := readFull(df.f, m, 0); err != nil {
-		return err
+	blocks := make(mirrorBlocks, (df.size+mirrorBlockSize-1)/mirrorBlockSize)
+	for i := range blocks {
+		off := int64(i) * mirrorBlockSize
+		blocks[i] = new([mirrorBlockSize]byte)
+		if err := readFull(df.f, blocks[i][:min(df.size-off, mirrorBlockSize)], off); err != nil {
+			return err
+		}
 	}
-	df.mem.Store(&m)
+	df.mem.Store(&blocks)
 	return nil
 }
 
 func (df *dataFile) mirror(b []byte, off int64) {
 	p := df.mem.Load()
-	if p == nil || int64(len(*p)) != off {
+	if p == nil {
 		return
 	}
-	m := append(*p, b...)
-	df.mem.Store(&m)
+	if off != df.written.Load() {
+		df.mem.Store(nil)
+		return
+	}
+	blocks := *p
+	for len(b) > 0 {
+		i := off / mirrorBlockSize
+		if i == int64(len(blocks)) {
+			blocks = append(blocks, new([mirrorBlockSize]byte))
+		}
+		n := copy(blocks[i][off%mirrorBlockSize:], b)
+		off += int64(n)
+		b = b[n:]
+	}
+	if len(blocks) != len(*p) {
+		df.mem.Store(new(blocks))
+	}
 }

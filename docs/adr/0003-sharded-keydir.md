@@ -12,7 +12,7 @@ Split the key index into 1024 shards, each with its own RWMutex and counters. Ev
 
 ## Consequences
 
-- Commands on different keys run in parallel, and a transaction cannot deadlock.
+- Commands on different shards can run in parallel. Blocking acquisition follows shard order. For explicit key sets spanning at least 128 shards, writers take turns acquiring the locks, not executing or committing. See [transaction locking](../architecture.md#transactions).
 - A command must know its keys before it runs. Scripts and other commands that find keys at run time will have to declare them, as Redis Cluster already requires.
 - KEYS, SCAN and DBSIZE outside MULTI lock one shard at a time, so they are not a point-in-time view.
 - Shards are also the unit of SCAN cursors, active expiry and the assignment of keys to logs ([ADR 4](0004-parallel-logs.md)).
