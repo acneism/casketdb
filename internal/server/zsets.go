@@ -242,6 +242,7 @@ func (c *collection) query(q zquery) ([]zitem, error) {
 		if start > stop {
 			return nil, nil
 		}
+		items = make([]zitem, 0, min(stop-start+1, 256))
 		from := start
 		if q.reverse {
 			from = n - 1 - start
@@ -337,6 +338,13 @@ func zadd(tx *bitcask.Tx, key []byte, pairs [][]byte, o zaddOptions) (reply, err
 	case o.incr && len(pairs) > 2:
 		return errorReply("ERR INCR option supports a single increment-element pair"), nil
 	}
+	if len(pairs) == 2 {
+		score, ok := parseFloat(pairs[0])
+		if !ok {
+			return errorReply(errNotFloat), nil
+		}
+		return addScores(tx, key, []float64{score}, pairs[1:], o)
+	}
 	scores := make([]float64, len(pairs)/2)
 	members := make([][]byte, len(pairs)/2)
 	for j := range scores {
@@ -354,13 +362,28 @@ func addScores(tx *bitcask.Tx, key []byte, scores []float64, members [][]byte, o
 	if bad != nil || err != nil {
 		return bad, err
 	}
+	r, err := z.addScores(scores, members, o)
+	if err == nil {
+		z.store()
+	}
+	return r, err
+}
+
+func (c *collection) addScores(scores []float64, members [][]byte, o zaddOptions) (reply, error) {
 	added, updated, processed := 0, 0, 0
 	var result float64
 	for j, score := range scores {
 		member := members[j]
-		value, found, err := z.get(member)
-		if err != nil {
-			return nil, err
+		var value []byte
+		var found bool
+		if c.table {
+			var err error
+			value, found, err = c.tx.IndexedValue(c.key, string(member))
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			_, _, value, found = c.blob.find(member)
 		}
 		if found && o.nx || !found && o.xx {
 			continue
@@ -387,11 +410,12 @@ func addScores(tx *bitcask.Tx, key []byte, scores []float64, members [][]byte, o
 		default:
 			updated++
 		}
-		if _, err := z.set(member, scoreKey(score)); err != nil {
+		if c.table {
+			c.setMember(string(member), scoreKey(score), found)
+		} else if _, err := c.set(member, scoreKey(score)); err != nil {
 			return nil, err
 		}
 	}
-	z.store()
 	switch {
 	case o.incr && processed == 0:
 		return nilReply, nil

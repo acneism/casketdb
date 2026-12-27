@@ -41,9 +41,17 @@ func cmdSAdd(tx *bitcask.Tx, args [][]byte) (reply, error) {
 	if bad != nil || err != nil {
 		return bad, err
 	}
+	r, err := s.addMembers(args[2:])
+	if err == nil {
+		s.store()
+	}
+	return r, err
+}
+
+func (c *collection) addMembers(members [][]byte) (reply, error) {
 	added := 0
-	for _, member := range args[2:] {
-		isNew, err := s.set(member, nil)
+	for _, member := range members {
+		isNew, err := c.set(member, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -51,7 +59,6 @@ func cmdSAdd(tx *bitcask.Tx, args [][]byte) (reply, error) {
 			added++
 		}
 	}
-	s.store()
 	return intReply(added), nil
 }
 
@@ -140,6 +147,15 @@ func cmdSPop(tx *bitcask.Tx, args [][]byte) (reply, error) {
 	s, bad, err := openSet(tx, args[1])
 	if bad != nil || err != nil {
 		return bad, err
+	}
+	if s.table && len(args) == 2 {
+		member, _, found, err := tx.RandomMember(s.key, false, nil)
+		if err != nil || !found {
+			return nilReply, err
+		}
+		s.del([]byte(member))
+		s.store()
+		return bulkReply(member), nil
 	}
 	popped, _, err := s.random(count, false)
 	if err != nil {

@@ -49,25 +49,30 @@ type shard struct {
 
 type table struct {
 	gen      uint64
-	members  map[string]entry
+	members  map[string]memberEntry
 	order    *skiplist
-	nodes    map[string]*skipNode
 	byMember bool
 }
 
-func (r memberRef) size(e entry) int64 {
-	n := uint64(len(r.key))
-	w := 1
-	for ; n >= 0x80; n >>= 7 {
-		w++
-	}
-	return recordSize(w+len(r.key)+8+len(r.member), int(e.valueSize))
+type memberEntry struct {
+	fileID    uint32
+	valueSize uint32
+	offset    int64
+	node      *skipNode
 }
 
-func (s *shard) member(r memberRef) (entry, bool) {
+func (e memberEntry) location() entry {
+	return entry{fileID: e.fileID, valueSize: e.valueSize, offset: e.offset}
+}
+
+func (r memberRef) size(e memberEntry) int64 {
+	return recordSize(r.keyLen(), int(e.valueSize))
+}
+
+func (s *shard) member(r memberRef) (memberEntry, bool) {
 	t := s.tables[r.key]
 	if t == nil || t.gen != r.gen {
-		return entry{}, false
+		return memberEntry{}, false
 	}
 	e, ok := t.members[r.member]
 	return e, ok
@@ -81,9 +86,9 @@ func (s *shard) ensureTable(key string, gen uint64, kind Kind) *table {
 	if s.tables == nil {
 		s.tables = make(map[string]*table)
 	}
-	t := &table{gen: gen, members: make(map[string]entry), byMember: kind&ByMember != 0}
+	t := &table{gen: gen, members: make(map[string]memberEntry), byMember: kind&ByMember != 0}
 	if kind&Ordered != 0 {
-		t.order, t.nodes = newSkiplist(), make(map[string]*skipNode)
+		t.order = newSkiplist()
 	}
 	s.tables[key] = t
 	return t
@@ -91,20 +96,24 @@ func (s *shard) ensureTable(key string, gen uint64, kind Kind) *table {
 
 func (s *shard) setMember(r memberRef, e entry, value []byte) {
 	t := s.ensureTable(r.key, r.gen, 0)
-	if old, ok := t.members[r.member]; ok {
+	old, exists := t.members[r.member]
+	if exists {
 		s.live -= r.size(old)
 	}
-	t.members[r.member] = e
-	s.live += r.size(e)
+	m := memberEntry{fileID: e.fileID, valueSize: e.valueSize, offset: e.offset, node: old.node}
 	if t.order != nil {
 		if t.byMember {
 			value = nil
 		}
-		if n := t.nodes[r.member]; n != nil {
-			t.order.delete(n.value, r.member)
+		if m.node == nil {
+			m.node = t.order.insert(value, r.member)
+		} else if !bytes.Equal(m.node.value, value) {
+			t.order.delete(m.node.value, r.member)
+			m.node = t.order.insert(value, r.member)
 		}
-		t.nodes[r.member] = t.order.insert(bytes.Clone(value), r.member)
 	}
+	t.members[r.member] = m
+	s.live += r.size(m)
 }
 
 func (s *shard) removeMember(r memberRef) {
@@ -115,9 +124,8 @@ func (s *shard) removeMember(r memberRef) {
 	t := s.tables[r.key]
 	delete(t.members, r.member)
 	s.live -= r.size(e)
-	if n := t.nodes[r.member]; n != nil {
-		t.order.delete(n.value, r.member)
-		delete(t.nodes, r.member)
+	if e.node != nil {
+		t.order.delete(e.node.value, r.member)
 	}
 }
 

@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	Version         = "1.0.0-rc.1"
 	redisVersion    = "7.2.0"
 	redisVersionNum = 0x070200
 )
 
-var ErrServerClosed = errors.New("server: closed")
+var (
+	Version         = "1.0.0-rc.1"
+	ErrServerClosed = errors.New("server: closed")
+)
 
 type Config struct {
 	MaxBulkLen    int
@@ -339,21 +341,11 @@ func (s *Server) runBatch(c *client, batch []queued) {
 	}
 	defer s.recoverCommand(c, batch[0].args[0])
 	c.caching = 0
-	var keys []string
-	single := true
-	for _, q := range batch {
-		n := len(keys)
-		keys = q.cmd.keys.extract(q.args, keys)
-		single = single && len(keys)-n <= 1 && q.cmd.script == nil
-	}
-	scope := bitcask.Keys(keys...)
-	if single {
-		scope = scope.Independent()
-	}
+	scope, run := planBatch(batch)
 	var replies arrayReply
 	start := s.clock()
 	err := s.update(scope, func(tx *bitcask.Tx) (err error) {
-		replies, err = runQueue(tx, batch)
+		replies, err = run(tx, batch)
 		return err
 	})
 	s.observe(start, len(batch))

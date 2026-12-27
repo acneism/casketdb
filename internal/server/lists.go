@@ -41,11 +41,12 @@ type listView struct {
 }
 
 func openList(tx *bitcask.Tx, key []byte) (*listView, reply, error) {
-	value, kind, found, err := tx.GetKind(string(key))
+	name := string(key)
+	value, kind, found, err := tx.GetKind(name)
 	if err != nil {
 		return nil, nil, err
 	}
-	l := &listView{tx: tx, key: string(key)}
+	l := &listView{tx: tx, key: name}
 	switch {
 	case !found:
 	case kind == typeList:
@@ -69,7 +70,9 @@ func openList(tx *bitcask.Tx, key []byte) (*listView, reply, error) {
 }
 
 func seqKey(i int64) string {
-	return string(binary.BigEndian.AppendUint64(nil, uint64(i)))
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(i))
+	return string(b[:])
 }
 
 func (l *listView) len() int64 {
@@ -146,11 +149,12 @@ func (l *listView) pop(left bool) ([]byte, error) {
 	if left {
 		seq = l.head
 	}
-	v, _, err := l.tx.GetMember(l.key, seqKey(seq))
+	member := seqKey(seq)
+	v, _, err := l.tx.GetMember(l.key, member)
 	if err != nil {
 		return nil, err
 	}
-	l.tx.DeleteMember(l.key, seqKey(seq))
+	l.tx.DeleteMember(l.key, member)
 	if left {
 		l.head++
 	} else {
@@ -205,7 +209,8 @@ func (l *listView) toTable(items [][]byte) {
 }
 
 func (l *listView) meta() []byte {
-	b := binary.LittleEndian.AppendUint64(nil, l.gen)
+	b := make([]byte, 8, 8+2*binary.MaxVarintLen64)
+	binary.LittleEndian.PutUint64(b, l.gen)
 	return binary.AppendVarint(binary.AppendVarint(b, l.head), l.tail)
 }
 
@@ -283,19 +288,22 @@ func pop(tx *bitcask.Tx, args [][]byte, left bool) (reply, error) {
 		}
 		return nilReply, nil
 	}
+	if len(args) == 2 {
+		v, err := l.pop(left)
+		if err != nil {
+			return nil, err
+		}
+		l.store()
+		return bulkReply(v), nil
+	}
 	popped, err := l.popN(left, count)
-	if err != nil {
-		return nil, err
-	}
-	if len(args) == 3 {
-		return membersReply(popped), nil
-	}
-	return bulkReply(popped[0]), nil
+	return membersReply(popped), err
 }
 
 func (l *listView) popN(left bool, count int64) ([][]byte, error) {
-	var popped [][]byte
-	for range min(count, l.len()) {
+	count = max(0, min(count, l.len()))
+	popped := make([][]byte, 0, min(count, 256))
+	for range count {
 		v, err := l.pop(left)
 		if err != nil {
 			return nil, err

@@ -18,11 +18,11 @@ In a cluster, durability of acknowledged writes comes from the Raft log, which i
 
 ## How a write reaches disk
 
-1. A transaction locks the shards of its keys, reserves space in the log, updates the in-memory index and queues the batch.
-2. The group-commit leader of each log writes the whole queue with one write call. Until then, readers see the new values from memory.
+1. A transaction locks the shards of its keys, reserves space in each affected log and queues its records.
+2. For a single log or independent writes, the transaction updates the in-memory index and releases the locks. Until the group-commit leader writes the queued records, readers can get the new values from memory.
 3. The client gets its reply after its batch is written, so it survives `kill -9`. With `always`, the reply also waits for the fsync.
 
-A batch in one log is atomic: a batch cut off by a crash is dropped on the next start. A batch that touches keys in several logs uses two-phase commit: its parts are written to every log first, then a commit record to each. Its locks are held until all commit records are written, so nobody reads a half-committed batch. A pipeline of commands that each touch one key, such as SET or LPUSH, is the exception. Its parts in different logs commit on their own, as separate commands would, so a crash can keep some of its commands and lose others. MULTI/EXEC and commands with several keys stay atomic after a process crash. To keep that guarantee across a power loss, use `appendfsync always`; see [crash recovery](#crash-recovery).
+A batch in one log is atomic: a batch cut off by a crash is dropped on the next start. A batch that touches keys in several logs uses two-phase commit: its parts are written to every log first, then a commit record to each. It updates the index only after both phases finish, while it still holds its shard locks. Readers cannot see a half-committed batch. A pipeline of commands that each touch one key, such as SET or LPUSH, is the exception. Its parts in different logs commit on their own, as separate commands would, so a crash can keep some of its commands and lose others. MULTI/EXEC and commands with several keys stay atomic after a process crash. To keep that guarantee across a power loss, use `appendfsync always`; see [crash recovery](#crash-recovery).
 
 A data log write or fsync failure is sticky. The database rejects further writes and reports the original failure on `SAVE` and shutdown even with an empty queue. It still closes files and releases locks. Do not rely on the page cache after a failed fsync; fix the disk, restart and check recovery before resuming writes.
 

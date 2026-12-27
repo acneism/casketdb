@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a new nightly pre-release from main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -80,3 +85,69 @@ jobs:
           name: ${{ matrix.target }}
           path: "**/testdata/fuzz/"
           if-no-files-found: ignore
+
+  package:
+    needs: [vuln, faults, fuzz]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Package Windows, Linux and macOS for amd64 and arm64
+        run: bash .github/package-nightly.sh "$RUNNER_TEMP/nightly"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ github.sha }}
+          path: ${{ runner.temp }}/nightly/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    needs: package
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: nightly-release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-${{ github.sha }}
+          path: dist
+      - name: Publish once per tested main commit
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="nightly-${GITHUB_SHA:0:12}"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            echo "Tag $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+          main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo "main has moved; skipping this build."
+            exit 0
+          fi
+          ci=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].conclusion // "pending or missing"')
+          if [[ "$ci" != success ]]; then
+            echo "::error::Push CI for $GITHUB_SHA: $ci. Rerun this job after CI passes."
+            exit 1
+          fi
+          archives=(casketdb-"$tag"-{linux,macos}-{amd64,arm64}.tar.gz casketdb-"$tag"-windows-{amd64,arm64}.zip)
+          sha256sum -b "${archives[@]}" | diff -u SHA256SUMS -
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "CasketDB Nightly · ${GITHUB_SHA:0:12}" \
+            --notes "Unsigned test builds from $GITHUB_SHA. Not a stable release. Verify your archive against SHA256SUMS. [Nightly run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)." \
+            "${archives[@]}" SHA256SUMS

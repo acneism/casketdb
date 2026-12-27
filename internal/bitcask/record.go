@@ -41,11 +41,23 @@ type memberRef struct {
 	member string
 }
 
+func (r memberRef) keyLen() int {
+	w := 1
+	for n := len(r.key); n >= 0x80; n >>= 7 {
+		w++
+	}
+	return w + len(r.key) + 8 + len(r.member)
+}
+
+func (r memberRef) appendKey(dst []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(r.key)))
+	dst = append(dst, r.key...)
+	dst = binary.LittleEndian.AppendUint64(dst, r.gen)
+	return append(dst, r.member...)
+}
+
 func (r memberRef) recordKey() string {
-	b := binary.AppendUvarint(make([]byte, 0, binary.MaxVarintLen64+len(r.key)+8+len(r.member)), uint64(len(r.key)))
-	b = append(b, r.key...)
-	b = binary.LittleEndian.AppendUint64(b, r.gen)
-	return string(append(b, r.member...))
+	return string(r.appendKey(make([]byte, 0, r.keyLen())))
 }
 
 func parseMemberKey(k []byte) (memberRef, bool) {
@@ -89,26 +101,40 @@ func recordSize(keyLen, valueLen int) int64 {
 	return int64(headerSize) + int64(keyLen) + int64(valueLen)
 }
 
-func appendRecord(dst []byte, flags byte, expireAt int64, key string, kind Kind, value []byte) []byte {
+func appendHeader(dst []byte, flags byte, expireAt int64, keyLen, valueLen int) []byte {
 	start := len(dst)
-	size := len(value)
-	if kind != 0 {
-		flags |= flagTyped
-		size++
-	}
 	dst = append(dst, make([]byte, headerSize)...)
 	h := dst[start:]
 	h[4] = flags
 	binary.LittleEndian.PutUint64(h[5:], uint64(expireAt))
-	binary.LittleEndian.PutUint32(h[13:], uint32(len(key)))
-	binary.LittleEndian.PutUint32(h[17:], uint32(size))
+	binary.LittleEndian.PutUint32(h[13:], uint32(keyLen))
+	binary.LittleEndian.PutUint32(h[17:], uint32(valueLen))
+	return dst
+}
+
+func finishRecord(dst []byte, start int, value []byte) []byte {
+	dst = append(dst, value...)
+	binary.LittleEndian.PutUint32(dst[start:], crc32.Checksum(dst[start+4:], castagnoli))
+	return dst
+}
+
+func appendRecord(dst []byte, flags byte, expireAt int64, key string, kind Kind, value []byte) []byte {
+	start := len(dst)
+	if kind != 0 {
+		flags |= flagTyped
+	}
+	dst = appendHeader(dst, flags, expireAt, len(key), storedSize(kind, value))
 	dst = append(dst, key...)
 	if kind != 0 {
 		dst = append(dst, byte(kind))
 	}
-	dst = append(dst, value...)
-	binary.LittleEndian.PutUint32(dst[start:], crc32.Checksum(dst[start+4:], castagnoli))
-	return dst
+	return finishRecord(dst, start, value)
+}
+
+func appendMemberRecord(dst []byte, flags byte, r memberRef, value []byte) []byte {
+	start := len(dst)
+	dst = appendHeader(dst, flags|flagMember, 0, r.keyLen(), len(value))
+	return finishRecord(r.appendKey(dst), start, value)
 }
 
 func storedSize(kind Kind, value []byte) int {

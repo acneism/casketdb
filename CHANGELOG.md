@@ -13,6 +13,7 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Added
 
+- [Nightly builds](docs/release.md#nightly-builds) for Windows, Linux and macOS on amd64 and arm64. The workflow publishes a pre-release with SHA-256 checksums after nightly and push CI checks pass for a new `main` revision.
 - Lua scripts and functions through [github.com/acneism/lua](https://github.com/acneism/lua): EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT LOAD, EXISTS, FLUSH and KILL, FCALL, FCALL_RO, and FUNCTION LOAD, DELETE, FLUSH, LIST, STATS, DUMP, RESTORE and KILL. A script runs as one transaction on the keys it declares and replicates as its effects. Function libraries are stored in `SYSTEM` and replicated like users. Trigonometric functions come from [github.com/acneism/lua-libm](https://github.com/acneism/lua-libm), LGPL-2.1-or-later, and match Redis to the last bit. See [scripts and functions](docs/commands.md#scripts-and-functions) and [ADR 13](docs/adr/0013-lua-scripting.md).
 - TIME.
 - The ACL category `@scripting`.
@@ -22,6 +23,9 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Changed
 
+- Pipelined list, set and sorted-set writes on one key share collection metadata and return a separate reply for each command. The sorted-set index stores a member's log position and ordering node together. Member records keep their existing layout and checksum.
+- Large writes select shards with a bitmap. Cross-log transactions, including `MSET`, still hold all shard locks through both commit phases but no longer build temporary read overlays.
+- Repeating `SADD` with only existing members no longer writes the key or invalidates `WATCH`.
 - Builds and the Docker builder now use Go 1.27.5 or newer for standard-library security fixes. Go source and module files use LF on Windows too.
 - The server checks configuration ranges and Raft flag combinations before opening the database. Raft takes a separate directory lock. Without Raft state, bootstrap and join now reject indexed keys, stored `SYSTEM` or a nonzero durable index. Standalone startup rejects a nonzero durable index or Raft state in the default location.
 - Cluster writes, `SYSTEM` replacements and published messages are limited to [63 MiB per encoded proposal](docs/replication.md#writes-on-the-leader). Larger proposals fail before reaching the Raft log.

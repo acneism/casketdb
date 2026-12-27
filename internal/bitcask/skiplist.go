@@ -2,6 +2,7 @@ package bitcask
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand/v2"
 	"slices"
 )
@@ -13,6 +14,37 @@ type skipNode struct {
 	member string
 	back   *skipNode
 	level  []skipLevel
+	inline [8]byte
+}
+
+func newSkipNode(level int, value []byte, member string) *skipNode {
+	var n *skipNode
+	switch {
+	case level == 1:
+		short := new(struct {
+			skipNode
+			levels [1]skipLevel
+		})
+		n = &short.skipNode
+		n.level = short.levels[:]
+	case level <= 4:
+		tower := new(struct {
+			skipNode
+			levels [4]skipLevel
+		})
+		n = &tower.skipNode
+		n.level = tower.levels[:level]
+	default:
+		n = &skipNode{level: make([]skipLevel, level)}
+	}
+	n.member = member
+	copy(n.inline[:], value)
+	if len(value) == len(n.inline) {
+		n.value = n.inline[:]
+	} else {
+		n.value = bytes.Clone(value)
+	}
+	return n
 }
 
 type skipLevel struct {
@@ -45,20 +77,31 @@ func (n *skipNode) step(reverse bool) *skipNode {
 	return n.level[0].next
 }
 
-func (sl *skiplist) insert(value []byte, member string) *skipNode {
-	var update [skipMaxLevel]*skipNode
-	var rank [skipMaxLevel]int
-	x := sl.head
+func (sl *skiplist) predecessors(value []byte, member string, update *[skipMaxLevel]*skipNode, rank *[skipMaxLevel]int) {
+	var buf [8]byte
+	copy(buf[:], value)
+	prefix := binary.BigEndian.Uint64(buf[:])
+	x, passed := sl.head, 0
 	for i := sl.level - 1; i >= 0; i-- {
-		if i < sl.level-1 {
-			rank[i] = rank[i+1]
-		}
-		for next := x.level[i].next; next != nil && orderLess(next.value, next.member, value, member); next = x.level[i].next {
-			rank[i] += x.level[i].span
+		for next := x.level[i].next; next != nil; next = x.level[i].next {
+			p := binary.BigEndian.Uint64(next.inline[:])
+			if p > prefix || p == prefix && !orderLess(next.value, next.member, value, member) {
+				break
+			}
+			passed += x.level[i].span
 			x = next
 		}
 		update[i] = x
+		if rank != nil {
+			rank[i] = passed
+		}
 	}
+}
+
+func (sl *skiplist) insert(value []byte, member string) *skipNode {
+	var update [skipMaxLevel]*skipNode
+	var rank [skipMaxLevel]int
+	sl.predecessors(value, member, &update, &rank)
 	level := 1
 	for level < skipMaxLevel && rand.Uint32()&3 == 0 {
 		level++
@@ -70,7 +113,7 @@ func (sl *skiplist) insert(value []byte, member string) *skipNode {
 		}
 		sl.level = level
 	}
-	x = &skipNode{value: value, member: member, level: make([]skipLevel, level)}
+	x := newSkipNode(level, value, member)
 	for i := range level {
 		x.level[i].next = update[i].level[i].next
 		update[i].level[i].next = x
@@ -94,14 +137,8 @@ func (sl *skiplist) insert(value []byte, member string) *skipNode {
 
 func (sl *skiplist) delete(value []byte, member string) {
 	var update [skipMaxLevel]*skipNode
-	x := sl.head
-	for i := sl.level - 1; i >= 0; i-- {
-		for next := x.level[i].next; next != nil && orderLess(next.value, next.member, value, member); next = x.level[i].next {
-			x = next
-		}
-		update[i] = x
-	}
-	x = x.level[0].next
+	sl.predecessors(value, member, &update, nil)
+	x := update[0].level[0].next
 	if x == nil || !bytes.Equal(x.value, value) || x.member != member {
 		return
 	}
@@ -157,27 +194,26 @@ type orderedView struct {
 	changed map[string]pendingOp
 	gone    []*skipNode
 	ranks   []int
-	added   *skiplist
+	added   skiplist
 }
 
-func newOrderedView(stored *skiplist, nodes map[string]*skipNode, changed map[string]pendingOp, byMember bool) *orderedView {
-	v := &orderedView{stored: stored, changed: changed, added: newSkiplist()}
+func newOrderedView(stored *skiplist, members map[string]memberEntry, changed map[string]pendingOp, byMember bool) *orderedView {
+	v := &orderedView{stored: stored, changed: changed}
 	for m, op := range changed {
-		if n := nodes[m]; n != nil {
+		if n := members[m].node; n != nil {
 			v.gone = append(v.gone, n)
-			v.ranks = append(v.ranks, stored.count(func(value []byte, member string) bool {
-				return orderLess(value, member, n.value, n.member)
-			}))
 		}
-		switch {
-		case op.deleted:
-		case byMember:
-			v.added.insert(nil, m)
-		default:
-			v.added.insert(op.value, m)
+		if op.deleted {
+			continue
 		}
+		if v.added.head == nil {
+			v.added = *newSkiplist()
+		}
+		if byMember {
+			op.value = nil
+		}
+		v.added.insert(op.value, m)
 	}
-	slices.Sort(v.ranks)
 	return v
 }
 
@@ -199,6 +235,15 @@ func (v *orderedView) storedAt(i int) *skipNode {
 	if i < 0 {
 		return nil
 	}
+	if len(v.gone) != 0 && v.ranks == nil {
+		v.ranks = make([]int, len(v.gone))
+		for j, n := range v.gone {
+			v.ranks[j] = v.stored.count(func(value []byte, member string) bool {
+				return orderLess(value, member, n.value, n.member)
+			})
+		}
+		slices.Sort(v.ranks)
+	}
 	for _, r := range v.ranks {
 		if r > i {
 			break
@@ -208,9 +253,12 @@ func (v *orderedView) storedAt(i int) *skipNode {
 	return v.stored.at(i)
 }
 
-func (v *orderedView) walk(from int, reverse bool, fn func(member string, value []byte) bool) {
-	if from < 0 || from >= v.length() {
-		return
+func (v *orderedView) start(from int, reverse bool) (*skipNode, *skipNode) {
+	if reverse && from == v.length()-1 {
+		return v.stored.tail, v.added.tail
+	}
+	if !reverse && from == 0 {
+		return v.stored.head.level[0].next, v.added.at(0)
 	}
 	before := 0
 	for a := v.added.at(0); a != nil; a = a.level[0].next {
@@ -222,10 +270,18 @@ func (v *orderedView) walk(from int, reverse bool, fn func(member string, value 
 		}
 		before++
 	}
-	x, y := v.storedAt(from-before), v.added.at(before)
+	x := v.storedAt(from - before)
 	if reverse {
-		y = v.added.at(before - 1)
+		before--
 	}
+	return x, v.added.at(before)
+}
+
+func (v *orderedView) walk(from int, reverse bool, fn func(member string, value []byte) bool) {
+	if from < 0 || from >= v.length() {
+		return
+	}
+	x, y := v.start(from, reverse)
 	for {
 		for x != nil && v.isChanged(x.member) {
 			x = x.step(reverse)

@@ -39,7 +39,9 @@ Any Redis client — `redis-cli`, `redis-benchmark`, go-redis, redis-py — work
 
 ## Quick start
 
-Build from source (Go 1.27.5 or newer):
+For testing, download a [nightly pre-release](https://github.com/acneism/casketdb/releases) for Windows, Linux or macOS (`amd64` or `arm64`). [Verify the checksum](docs/release.md#nightly-builds), unpack the archive and run `./casketdb -dir data` (`.\casketdb.exe -dir data` in PowerShell) in the extracted directory. Use a disposable data directory, not production data.
+
+Or build from source (Go 1.27.5 or newer):
 
 ```bash
 git clone https://github.com/acneism/casketdb
@@ -109,7 +111,9 @@ Design and development:
 
 ## Performance
 
-These measurements are for commit `bbe90eb`, not `1.0.0-rc.1`. Tests ran on a 4-core laptop (AMD Ryzen 5 3500U, WSL2). The Redis comparison used `redis-benchmark` and Redis 7.2 with AOF `everysec`.
+In the [release candidate write benchmarks](docs/benchmarks.md#pipelined-writes-on-the-release-candidate), the seven previously slowest pipelined writes improved by 1.25–2.30× over the pre-optimization build. At pipeline depth 16, `SADD` reached 0.60× and `ZPOPMIN` 0.55× the throughput of Redis 7.2.16 with AOF `everysec`. `MSET`, `LPUSH`, `LPOP`, `SPOP` and `ZADD` reached 0.43–0.48×. The random set and sorted-set pop workloads include empty replies.
+
+The following **earlier** measurements are for commit `bbe90eb`, not `1.0.0-rc.1`. Tests ran on a 4-core laptop (AMD Ryzen 5 3500U, WSL2). The Redis comparison used `redis-benchmark` and Redis 7.2 with AOF `everysec`.
 
 - Pipelined SET and GET from one client ran at 1.2 and 1.1 times Redis's rate. From four clients they ran at 1.3 and 1.5 times.
 - Commands on one hot list, set, hash or sorted set ran at 0.25–0.5 of Redis's rate.

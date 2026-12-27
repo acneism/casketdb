@@ -92,6 +92,8 @@ wsl ./fault.test -test.run TestFaults -test.timeout 30m -fault.duration=5m -faul
 
 The [nightly workflow](.github/workflows/nightly.yml), which can also be started by hand, runs govulncheck, so a new advisory shows up without a push, `TestFaults` with linearizable reads, `TestFaults` with lease reads and `TestMembershipChanges`, ten minutes each, and every fuzz test for ten minutes. A failed run keeps the node logs, the Porcupine visualization or the failing fuzz input as build artifacts. To fuzz locally, run for example `go test -run '^$' -fuzz '^FuzzEntry$' -fuzztime 5m ./internal/replica`; a failing input lands in the package's `testdata/fuzz` directory and becomes a regression test once committed.
 
+After the nightly checks pass, the read-only `package` job cross-compiles [nightly builds](docs/release.md#nightly-builds). To test the packaging locally from the repository root, run `bash .github/package-nightly.sh dist` with Go, Git, GNU tar, gzip, zip and sha256sum installed. The output directory must not already exist. Only `publish` has write permission; it does not check out the repository or run the binaries.
+
 `main` is protected: a commit lands there only after CI has passed on it, on a branch that is up to date with `main`. Push a branch, open a pull request, wait for a green run, then merge.
 
 ### Benchmarks
@@ -100,7 +102,10 @@ Benchmarks live next to the code, for example:
 
 ```bash
 go test -run '^$' -bench 'BenchmarkReplicatedSet' ./internal/replica
+go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server
 ```
+
+`BenchmarkWriteBatch16` measures batches of 16 already parsed commands, including the write and RESP2 replies, without TCP or fsync. It seeds the pop benchmarks before timing so that every pop returns a member. Compare equal iteration counts: the collection size affects the cost per batch.
 
 Fsync time varies a lot between runs. When you compare two builds, alternate their runs instead of running one after the other; see [benchmarks](docs/benchmarks.md#methodology-notes).
 

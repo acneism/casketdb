@@ -12,6 +12,8 @@ A collection key whose type byte has bit 0x40 set, next to the table bit, keeps 
 
 A transaction reads the order through a view: the stored skiplist, minus the members the transaction or a proposal of its term changed, plus their new values. Counting and positioning in the view cost O(log n) for the stored skiplist and O(k log n + k²) for k changed members, so a sorted set that is changing all the time on a leader is not sorted again for each read.
 
+The member map stores the log position and a pointer to the ordering node in one entry. The node keeps an eight-byte, zero-padded prefix for comparisons. Equal prefixes still require a full value comparison, then a member comparison, so variable-length values and ties keep their original order. `ZADD` reads the old score from that index only if neither a staged change nor a proposal in the same term overrides it. Traversal from either end merges the two lists directly; only an interior seek needs the ranks of removed nodes.
+
 ## Consequences
 
 - Rank, count and range on a large sorted set cost O(log n), plus the members returned.

@@ -64,17 +64,43 @@ func TestSkiplistModel(t *testing.T) {
 	}
 }
 
+func TestSkiplistSharedPrefixes(t *testing.T) {
+	values := []string{"", "\x00", "a", "a\x00", "a\x00\x00", "abcdefgh", "abcdefgh\x00", "abcdefghi", "abcdefghi\x00", "abcdefgj", "\xff"}
+	sl := newSkiplist()
+	for i := len(values) - 1; i >= 0; i-- {
+		value := []byte(values[i])
+		sl.insert(value, "b")
+		sl.insert(value, "a")
+		clear(value)
+	}
+	for i, want := range values {
+		for j, m := range []string{"a", "b"} {
+			n := sl.at(2*i + j)
+			if n == nil || string(n.value) != want || n.member != m {
+				t.Fatalf("rank %d: got %+v, want %q %q", 2*i+j, n, want, m)
+			}
+		}
+	}
+	for _, v := range values {
+		sl.delete([]byte(v), "a")
+		sl.delete([]byte(v), "b")
+	}
+	if sl.length != 0 || sl.tail != nil {
+		t.Fatal("skiplist not empty after deleting every value")
+	}
+}
+
 func TestOrderedViewModel(t *testing.T) {
 	rng := rand.New(rand.NewPCG(9, 10))
 	for round := range 300 {
-		stored, nodes := newSkiplist(), make(map[string]*skipNode)
+		stored, members := newSkiplist(), make(map[string]memberEntry)
 		values := make(map[string][]byte)
 		for range rng.IntN(60) {
 			m, v := fmt.Sprint(rng.IntN(80)), []byte{byte(rng.IntN(8))}
-			if n := nodes[m]; n != nil {
+			if n := members[m].node; n != nil {
 				stored.delete(n.value, m)
 			}
-			nodes[m], values[m] = stored.insert(v, m), v
+			members[m], values[m] = memberEntry{node: stored.insert(v, m)}, v
 		}
 		changed := make(map[string]pendingOp)
 		for range rng.IntN(12) {
@@ -92,7 +118,7 @@ func TestOrderedViewModel(t *testing.T) {
 			model = append(model, skipItem{v, m})
 		}
 		slices.SortFunc(model, compareItems)
-		view := newOrderedView(stored, nodes, changed, false)
+		view := newOrderedView(stored, members, changed, false)
 		if view.length() != len(model) {
 			t.Fatalf("round %d: length %d, model %d", round, view.length(), len(model))
 		}

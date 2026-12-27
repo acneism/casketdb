@@ -90,11 +90,12 @@ type collection struct {
 }
 
 func openCollection(tx *bitcask.Tx, key []byte, typ bitcask.Kind) (*collection, reply, error) {
-	value, kind, found, err := tx.GetKind(string(key))
+	name := string(key)
+	value, kind, found, err := tx.GetKind(name)
 	if err != nil {
 		return nil, nil, err
 	}
-	c := &collection{tx: tx, key: string(key), typ: typ}
+	c := &collection{tx: tx, key: name, typ: typ}
 	switch {
 	case !found:
 	case kind == typ:
@@ -139,24 +140,30 @@ func (c *collection) has(field []byte) (bool, error) {
 }
 
 func (c *collection) set(field, value []byte) (bool, error) {
-	c.dirty = true
 	if !c.table {
 		var added bool
 		c.blob, added = c.blob.put(field, value)
+		c.dirty = c.dirty || added || c.typ != typeSet
 		if len(field) > maxListpackItem || len(value) > maxListpackItem || (added && c.blob.len() > maxListpackLen) {
 			c.convert()
 		}
 		return added, nil
 	}
-	_, found, err := c.tx.GetMember(c.key, string(field))
-	if err != nil {
+	member := string(field)
+	found, err := c.tx.HasMember(c.key, member)
+	if err != nil || found && c.typ == typeSet {
 		return false, err
 	}
-	c.tx.PutMember(c.key, string(field), value)
+	c.setMember(member, value, found)
+	return !found, nil
+}
+
+func (c *collection) setMember(member string, value []byte, found bool) {
+	c.tx.PutMember(c.key, member, value)
+	c.dirty = true
 	if !found {
 		c.count++
 	}
-	return !found, nil
 }
 
 func (c *collection) del(field []byte) bool {
@@ -188,30 +195,52 @@ func (c *collection) random(count int64, values bool) ([][]byte, [][]byte, error
 	if !c.table || (count > 0 && count*2 >= int64(c.len())) {
 		var all, allValues [][]byte
 		if err := c.each(values, func(field, value []byte) {
-			all, allValues = append(all, field), append(allValues, value)
+			all = append(all, field)
+			if values {
+				allValues = append(allValues, value)
+			}
 		}); err != nil {
 			return nil, nil, err
 		}
 		for _, i := range randomPicks(len(all), count) {
-			fields, vals = append(fields, all[i]), append(vals, allValues[i])
+			fields = append(fields, all[i])
+			if values {
+				vals = append(vals, allValues[i])
+			}
 		}
 		return fields, vals, nil
 	}
-	picked := make(map[string]bool)
-	skip := func(member string) bool { return count > 0 && picked[member] }
-	for range max(count, -count) {
+	n := max(count, -count)
+	fields = make([][]byte, 0, min(n, 256))
+	if values {
+		vals = make([][]byte, 0, cap(fields))
+	}
+	var picked map[string]bool
+	var skip func(string) bool
+	if count > 1 {
+		picked = make(map[string]bool, cap(fields))
+		skip = func(member string) bool { return picked[member] }
+	}
+	for range n {
 		member, value, ok, err := c.tx.RandomMember(c.key, values, skip)
 		if err != nil || !ok {
 			return fields, vals, err
 		}
-		picked[member] = true
-		fields, vals = append(fields, []byte(member)), append(vals, value)
+		if picked != nil {
+			picked[member] = true
+		}
+		fields = append(fields, []byte(member))
+		if values {
+			vals = append(vals, value)
+		}
 	}
 	return fields, vals, nil
 }
 
 func (c *collection) meta() []byte {
-	return binary.AppendUvarint(binary.LittleEndian.AppendUint64(nil, c.gen), uint64(c.count))
+	b := make([]byte, 8, 8+binary.MaxVarintLen64)
+	binary.LittleEndian.PutUint64(b, c.gen)
+	return binary.AppendUvarint(b, uint64(c.count))
 }
 
 func newGen() uint64 {

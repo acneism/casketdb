@@ -2,6 +2,28 @@
 
 `1.0.0-rc.1` is a candidate, not a production certification. A successful build on one OS does not exercise another OS's file locks, memory mapping or crash recovery. Record the commit, toolchain, test results and backup rehearsal for the **same revision** before promoting it.
 
+## Nightly builds
+
+[GitHub Releases](https://github.com/acneism/casketdb/releases) lists unsigned test builds as `nightly-<short-sha>`, using the first 12 characters of the commit SHA. They are pre-releases, never `Latest`. Each includes `SHA256SUMS` and six archives: `.zip` for Windows and `.tar.gz` for Linux and macOS, each for `amd64` (Intel/AMD x86-64) and `arm64` (including Apple silicon). Each archive contains the server, `BUILD.txt` with the full commit and target, and license and notice files. `INFO`, startup logs and metrics distinguish these builds with `+nightly.<short commit>`.
+
+Download the archive for your machine and `SHA256SUMS` from the **same release**. Before extracting, compare the SHA-256 digest with the entry for that exact filename. Use `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS or `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell. Do not run a file if the digests differ.
+
+[Nightly](https://github.com/acneism/casketdb/actions/workflows/nightly.yml) is scheduled at 02:00 UTC. Once the vulnerability, fault and fuzz checks pass, the archives are available as a workflow artifact for seven days. Publication also requires the current `main` tip and successful push CI for that exact commit. A repeat run leaves existing tags and releases untouched. If CI was still pending, rerun the failed `publish` job once CI passes.
+
+To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
+
+## Local verification — 2026-12-27
+
+These checks used the working tree based on `dc95a20` with the [pipelined write changes](benchmarks.md#pipelined-writes-on-the-release-candidate), not a published build.
+
+- Go 1.27.5, amd64: all packages passed with coverage on Windows and Linux (Ubuntu 24.04 under WSL2). Linux coverage was 86.0% for Bitcask, 87.8% for replica and 88.0% for server. The Linux `go test -race` run also passed. The Linux source and module files were compared with the Windows working tree.
+- The differential test passed against disposable Redis 7.2.16 for seeds 1, 97 and 1234, 50,000 commands each, with the project's documented tolerances. Formatting, vet, build, module checks, golangci-lint and govulncheck passed.
+- The five fuzz targets passed at CI durations. Porcupine accepted three one-minute Linux fault histories (linearizable reads, lease reads and membership changes): 133,849 completed operations and 131 with unknown outcomes. All 23 member additions and 23 removals succeeded.
+- All six local nightly archives passed checksum and executable checks. Against the extracted Windows amd64 binary, 50 clients at pipeline depth 16 issued 51,200 commands each of `LPUSH`, `LPOP`, `SADD`, `SPOP`, `ZADD` and `ZPOPMIN`. The three pop runs returned every inserted member exactly once, with matching scores for the sorted set. Each key was gone after the last pop. The local packages were built from a modified checkout, not a published commit.
+- The pre-optimization binary wrote a list, set and sorted set with 4,096 elements each and TTLs. The new binary read them, removed 1,024 elements from each, wrote 2,560 keys through pipelined `MSET` and updated a score. After `SIGKILL` without a final `SAVE`, the new binary and then the pre-optimization binary read every remaining element, score, TTL and key. This checks a process crash, not power loss.
+
+Still required on the final revision: hosted CI including macOS and the container restart test, full nightly durations and a backup rehearsal on representative data. These local checks do not promote the candidate to stable.
+
 ## Local verification — 2026-12-26
 
 These results are for the `1.0.0-rc.1` working tree based on `ff22c4e`, not a tagged build or a CI run.
@@ -13,7 +35,7 @@ These results are for the `1.0.0-rc.1` working tree based on `ff22c4e`, not a ta
 - On the upgraded cluster, 64 clients issued 139,264 `INCR` calls on one key. Every value from 1 to 139,264 was returned exactly once. After log compaction, a new learner caught up from the snapshot at index `139273`. It retained the counter, 250 hash fields, TTLs, ACLs and a stored function. It was promoted and took leadership. After removal of the old leader, `SAVE` and a full restart, all three voters agreed.
 - A Windows process serving TLS 1.3 passed `SAVE`, forced termination and restart without `CASKETDB_REQUIREPASS`. Authentication was still required, the read-only user could not write, and `FCALL`, `PTTL`, `INFO` and metrics returned the expected results. This did not test the container image.
 
-Still required: native Linux and macOS tests, Linux race detection and coverage, disposable Redis 7.2, container restart checks and full nightly runs. The rehearsal used generated data. Repeat it on isolated copies of the target workload before deployment.
+At the time of that run the Linux, macOS, Redis, container and full nightly checks were still outstanding. The rehearsal used generated data. Repeat it on isolated copies of the target workload before deployment.
 
 ## Release gates
 

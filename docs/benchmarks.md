@@ -1,6 +1,35 @@
 # Benchmarks
 
-All numbers below were measured on one machine: AMD Ryzen 5 3500U (4 cores, 8 threads), Windows 10 and Linux under WSL2 on the same laptop. The comparison with Redis and etcd comes first. The sections after it come from `go test -bench` in-process benchmarks and show the effect of CasketDB's own changes.
+All numbers below were measured on one machine: AMD Ryzen 5 3500U (4 cores, 8 threads), Windows 10 and Linux under WSL2 on the same laptop. The latest write measurements and the earlier Redis and etcd comparison are separate experiments.
+
+## Pipelined writes on the release candidate
+
+Measured on 2026-12-27 under WSL2, Linux amd64, Go 1.27.5. **Before** is the `dc95a20` working tree with the nightly build changes but without the write optimizations. **After** includes the optimizations in this tree. Both ran with their defaults (four logs, `appendfsync everysec`). Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.
+
+Thousands of commands per second, rounded to one decimal place. Each throughput column is the median of three runs. The last two columns are medians of the **within-round ratios**, not ratios of the displayed medians.
+
+| Command | Before | After | Redis AOF | After / before | After / Redis AOF |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MSET of 10 keys | 24.5 | 30.4 | 63.6 | 1.25 | 0.48 |
+| LPUSH | 115.2 | 159.4 | 335.6 | 1.32 | 0.47 |
+| LPOP | 125.3 | 171.8 | 352.9 | 1.36 | 0.48 |
+| SADD | 108.8 | 214.8 | 344.1 | 1.96 | 0.60 |
+| SPOP | 89.2 | 146.1 | 332.4 | 1.68 | 0.46 |
+| ZADD | 30.0 | 49.3 | 111.4 | 1.60 | 0.43 |
+| ZPOPMIN | 88.7 | 215.0 | 391.7 | 2.30 | 0.55 |
+| HSET (control) | 103.9 | 131.3 | 253.0 | 1.26 | 0.52 |
+
+`SADD` and `ZPOPMIN` crossed half of Redis's throughput. `MSET`, `LPUSH`, `LPOP`, `SPOP` and `ZADD` did not. In particular, `MSET` still waits for both cross-log commit phases. Its median reported p99 was 180 ms, down from 227 ms, versus 29 ms for Redis. For `ZPOPMIN` it was 10.9 ms, down from 57.0 ms, versus 4.6 ms for Redis.
+
+Each server started with an empty directory for each round. The order was before / Redis / after, after / before / Redis, then Redis / after / before. For each server, run the following once per command, replacing `lpush` in turn with `lpop`, `sadd`, `spop`, `hset`, `zadd`, `zpopmin` and `mset`, in that order, without clearing the database between commands:
+
+```bash
+redis-benchmark -h 127.0.0.1 -p 6379 -n 2000000 -r 1000000 -c 50 -P 16 -d 3 -t lpush --csv
+```
+
+Throughput is two million divided by elapsed monotonic seconds for the whole client invocation. Latency is from `redis-benchmark`. The client and server share the CPU. Random members repeat, so the `SADD` and `ZADD` runs create fewer than two million members. Their corresponding pop runs **include empty replies**. Do not interpret them as the cost of two million successful removals.
+
+For a separate check without empty pops, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server`. This measures a whole 16-command batch, including the log write and RESP2 encoding, without TCP, request parsing or fsync. The set and sorted-set inputs have unique members; every pop must return data. On Windows amd64 the median `ZPOPMIN` batch took 44.5 µs instead of 168.3 µs, with 145 allocations instead of 511. `SPOP` took 61.7 µs instead of 141.8 µs, with 81 allocations instead of 273. These are medians of three runs of each build with the same benchmark harness.
 
 ## Comparison with Redis and etcd
 

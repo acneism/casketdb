@@ -1,8 +1,10 @@
 package bitcask
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 )
@@ -66,6 +68,7 @@ type Tx struct {
 	independent bool
 	shards      []int
 	shardBuf    [4]int
+	shardMask   *[numShards / 64]uint64
 	pending     map[string]pendingOp
 	term        uint64
 	depends     uint64
@@ -74,6 +77,8 @@ type Tx struct {
 
 	pendingMembers map[memberRef]pendingOp
 	memberOrder    []memberRef
+	genKey         string
+	generation     uint64
 }
 
 func (db *DB) begin(scope Scope, writable bool) *Tx {
@@ -85,16 +90,36 @@ func (db *DB) begin(scope Scope, writable bool) *Tx {
 		}
 	case tx.shardwise:
 	default:
-		tx.shards = tx.shardBuf[:0]
-		for _, key := range scope.keys {
-			tx.shards = append(tx.shards, shardIndex(key))
-		}
-		slices.Sort(tx.shards)
-		tx.shards = slices.Compact(tx.shards)
+		tx.selectShards(scope.keys)
 		tx.lockShards()
 	}
 	tx.now = db.nowMs()
 	return tx
+}
+
+func (tx *Tx) selectShards(keys []string) {
+	tx.shards = tx.shardBuf[:0]
+	if len(keys) <= len(tx.shardBuf) {
+		for _, key := range keys {
+			tx.shards = append(tx.shards, shardIndex(key))
+		}
+		if len(tx.shards) > 1 {
+			slices.Sort(tx.shards)
+			tx.shards = slices.Compact(tx.shards)
+		}
+		return
+	}
+	tx.shardMask = new([numShards / 64]uint64)
+	for _, key := range keys {
+		i := shardIndex(key)
+		tx.shardMask[i/64] |= 1 << (i % 64)
+	}
+	tx.shards = make([]int, 0, min(len(keys), numShards))
+	for word, mask := range tx.shardMask {
+		for ; mask != 0; mask &= mask - 1 {
+			tx.shards = append(tx.shards, word*64+bits.TrailingZeros64(mask))
+		}
+	}
 }
 
 const lockRounds = 4
@@ -332,7 +357,7 @@ func (db *DB) Dump(fn func(op Op) error) error {
 			}
 			for member, me := range s.tables[key].members {
 				r := memberRef{key, gen, member}
-				mv, err := g.readMember(s, r, me)
+				mv, err := g.readMember(s, r, me.location())
 				if err != nil {
 					s.mu.RUnlock()
 					return err
@@ -387,15 +412,16 @@ func (tx *Tx) liveMembers() []memberRef {
 	if len(tx.memberOrder) == 0 {
 		return nil
 	}
-	gens := make(map[string]uint64)
-	var live []memberRef
-	for _, r := range tx.memberOrder {
-		gen, ok := gens[r.key]
-		if !ok {
-			gen, _, _ = tx.gen(r.key)
-			gens[r.key] = gen
+	live := tx.memberOrder[:0]
+	var key string
+	var gen uint64
+	var ok bool
+	for i, r := range tx.memberOrder {
+		if i == 0 || key != r.key {
+			key = r.key
+			gen, ok, _ = tx.gen(key)
 		}
-		if gen == r.gen {
+		if ok && gen == r.gen {
 			live = append(live, r)
 		}
 	}
@@ -403,15 +429,29 @@ func (tx *Tx) liveMembers() []memberRef {
 }
 
 func (tx *Tx) gen(key string) (uint64, bool, error) {
+	if tx.generation != 0 && tx.genKey == key {
+		return tx.generation, true, nil
+	}
 	v, kind, ok, err := tx.GetKind(key)
 	if err != nil || !ok {
 		return 0, false, err
 	}
 	gen, ok := tableGen(kind, v)
+	if ok {
+		tx.genKey, tx.generation = key, gen
+	}
 	return gen, ok, nil
 }
 
 func (tx *Tx) GetMember(key, member string) ([]byte, bool, error) {
+	return tx.getMember(key, member, false)
+}
+
+func (tx *Tx) IndexedValue(key, member string) ([]byte, bool, error) {
+	return tx.getMember(key, member, true)
+}
+
+func (tx *Tx) getMember(key, member string, indexed bool) ([]byte, bool, error) {
 	gen, ok, err := tx.gen(key)
 	if err != nil || !ok {
 		return nil, false, err
@@ -420,7 +460,7 @@ func (tx *Tx) GetMember(key, member string) ([]byte, bool, error) {
 	if s == nil {
 		return nil, false, ErrNotLocked
 	}
-	return tx.readMember(i, s, memberRef{key, gen, member})
+	return tx.readMember(i, s, memberRef{key, gen, member}, indexed)
 }
 
 func (tx *Tx) HasMember(key, member string) (bool, error) {
@@ -436,29 +476,38 @@ func (tx *Tx) HasMember(key, member string) (bool, error) {
 	return found, nil
 }
 
-func (tx *Tx) lookupMember(s *shard, r memberRef) (pendingOp, entry, bool) {
-	if op, ok := tx.pendingMembers[r]; ok {
-		return op, entry{}, !op.deleted
-	}
-	if tx.term != 0 {
-		if op, ok := s.proposedMembers[r]; ok && op.term == tx.term {
-			tx.depends = max(tx.depends, op.id)
-			return op.pendingOp, entry{}, !op.deleted
-		}
+func (tx *Tx) lookupMember(s *shard, r memberRef) (pendingOp, memberEntry, bool) {
+	if op, ok := tx.memberChange(s, r); ok {
+		return op, memberEntry{}, !op.deleted
 	}
 	e, ok := s.member(r)
 	return pendingOp{}, e, ok
 }
 
-func (tx *Tx) readMember(i int, s *shard, r memberRef) ([]byte, bool, error) {
+func (tx *Tx) memberChange(s *shard, r memberRef) (pendingOp, bool) {
+	if op, ok := tx.pendingMembers[r]; ok {
+		return op, true
+	}
+	if tx.term != 0 {
+		if op, ok := s.proposedMembers[r]; ok && op.term == tx.term {
+			tx.depends = max(tx.depends, op.id)
+			return op.pendingOp, true
+		}
+	}
+	return pendingOp{}, false
+}
+
+func (tx *Tx) readMember(i int, s *shard, r memberRef, indexed bool) ([]byte, bool, error) {
 	op, e, ok := tx.lookupMember(s, r)
 	switch {
 	case !ok:
 		return nil, false, nil
-	case e == entry{}:
+	case e == memberEntry{}:
 		return op.value, true, nil
+	case indexed && e.node != nil && !s.tables[r.key].byMember:
+		return bytes.Clone(e.node.value), true, nil
 	}
-	v, err := tx.db.groupOfShard(i).readMember(s, r, e)
+	v, err := tx.db.groupOfShard(i).readMember(s, r, e.location())
 	return v, err == nil, err
 }
 
@@ -520,7 +569,7 @@ func (tx *Tx) Members(key string, values bool, fn func(member string, value []by
 			_, _, found := tx.lookupMember(s, r)
 			return !found || fn(member, nil), nil
 		}
-		v, found, err := tx.readMember(i, s, r)
+		v, found, err := tx.readMember(i, s, r, false)
 		if err != nil || !found {
 			return err == nil, err
 		}
@@ -570,44 +619,47 @@ func (tx *Tx) RandomMember(key string, values bool, skip func(member string) boo
 	if s == nil {
 		return "", nil, false, ErrNotLocked
 	}
-	present := func(member string) bool {
-		if skip != nil && skip(member) {
-			return false
-		}
-		_, _, found := tx.lookupMember(s, memberRef{key, gen, member})
-		return found
-	}
-	var picks []string
+	var candidates [randomSpan]string
+	picks := candidates[:0]
+	index := rand.IntN(randomSpan)
 	t := s.tables[key]
 	if t != nil && t.gen == gen {
 		for member := range t.members {
-			if present(member) {
-				if picks = append(picks, member); len(picks) == randomSpan {
-					break
+			if skip != nil && skip(member) {
+				continue
+			}
+			if len(tx.pendingMembers) != 0 || tx.term != 0 {
+				if op, ok := tx.memberChange(s, memberRef{key, gen, member}); ok && op.deleted {
+					continue
 				}
+			}
+			picks = append(picks, member)
+			if len(picks) > index {
+				break
 			}
 		}
 	}
 	if len(picks) == 0 {
 		for member := range tx.extraMembers(s, key, gen) {
-			if t != nil && t.gen == gen {
-				if _, committed := t.members[member]; committed {
-					continue
-				}
+			if skip != nil && skip(member) {
+				continue
 			}
-			if present(member) {
+			if op, ok := tx.memberChange(s, memberRef{key, gen, member}); ok && !op.deleted {
 				picks = append(picks, member)
 			}
 		}
+		if len(picks) == 0 {
+			return "", nil, false, nil
+		}
+		index = rand.IntN(len(picks))
+	} else if index >= len(picks) {
+		index = rand.IntN(len(picks))
 	}
-	if len(picks) == 0 {
-		return "", nil, false, nil
-	}
-	member := picks[rand.IntN(len(picks))]
+	member := picks[index]
 	if !values {
 		return member, nil, true, nil
 	}
-	v, found, err := tx.readMember(i, s, memberRef{key, gen, member})
+	v, found, err := tx.readMember(i, s, memberRef{key, gen, member}, false)
 	return member, v, found, err
 }
 
@@ -644,7 +696,7 @@ func (tx *Tx) orderedMembers(key string) (*orderedView, error) {
 	case t == nil || t.gen != gen:
 		return newOrderedView(newSkiplist(), nil, changed, byMember), nil
 	case t.order != nil:
-		return newOrderedView(t.order, t.nodes, changed, byMember), nil
+		return newOrderedView(t.order, t.members, changed, byMember), nil
 	}
 	sl := newSkiplist()
 	err = tx.Members(key, !byMember, func(member string, value []byte) bool {
@@ -671,9 +723,17 @@ func (tx *Tx) MemberRange(key string, from int, reverse bool, fn func(member str
 	return nil
 }
 
+func (tx *Tx) ReserveMembers(n int) {
+	if tx.pendingMembers == nil && n > 0 {
+		n = min(n, 1024)
+		tx.pendingMembers = make(map[memberRef]pendingOp, n)
+		tx.memberOrder = make([]memberRef, 0, n)
+	}
+}
+
 func (tx *Tx) stageMember(r memberRef, op pendingOp) {
 	if tx.pendingMembers == nil {
-		tx.pendingMembers = make(map[memberRef]pendingOp)
+		tx.ReserveMembers(1)
 	}
 	if _, ok := tx.pendingMembers[r]; !ok {
 		tx.memberOrder = append(tx.memberOrder, r)
@@ -687,13 +747,18 @@ func (tx *Tx) Now() int64 {
 
 func (tx *Tx) shardFor(key string) (int, *shard) {
 	i := shardIndex(key)
-	if !tx.all {
-		if _, ok := slices.BinarySearch(tx.shards, i); !ok {
-			tx.err = ErrNotLocked
-			return i, nil
-		}
+	if !tx.all && !tx.holdsShard(i) {
+		tx.err = ErrNotLocked
+		return i, nil
 	}
 	return i, &tx.db.kd.shards[i]
+}
+
+func (tx *Tx) holdsShard(i int) bool {
+	if tx.shardMask != nil {
+		return tx.shardMask[i/64]&(1<<(i%64)) != 0
+	}
+	return slices.Contains(tx.shards, i)
 }
 
 func (tx *Tx) Get(key string) ([]byte, bool, error) {
@@ -961,8 +1026,12 @@ func (tx *Tx) Delete(key string) bool {
 }
 
 func (tx *Tx) stage(key string, op pendingOp) {
+	if tx.genKey == key {
+		tx.generation = 0
+	}
 	if tx.pending == nil {
-		tx.pending = make(map[string]pendingOp)
+		tx.pending = make(map[string]pendingOp, len(tx.shards))
+		tx.order = make([]string, 0, len(tx.shards))
 	}
 	if _, ok := tx.pending[key]; !ok {
 		tx.order = append(tx.order, key)
@@ -976,7 +1045,6 @@ type groupBatch struct {
 	keys          []string
 	offsets       []int64
 	members       []memberRef
-	memberKeys    []string
 	memberOffsets []int64
 }
 
@@ -991,6 +1059,9 @@ func (tx *Tx) commit() ([]waitPoint, error) {
 			}
 		}
 		gb := &groupBatch{g: g}
+		if len(tx.order) > len(db.groups) {
+			gb.keys = make([]string, 0, len(tx.order)/len(db.groups))
+		}
 		parts = append(parts, gb)
 		return gb
 	}
@@ -1009,13 +1080,17 @@ func (tx *Tx) commit() ([]waitPoint, error) {
 		gb := part(key)
 		gb.keys = append(gb.keys, key)
 	}
-	for _, r := range tx.liveMembers() {
+	members := tx.liveMembers()
+	for _, r := range members {
 		if tx.pendingMembers[r].deleted {
 			if _, stored := db.kd.shard(r.key).member(r); !stored {
 				continue
 			}
 		}
 		gb := part(r.key)
+		if gb.members == nil && len(tx.shards) == 1 {
+			gb.members = members[:0]
+		}
 		gb.members = append(gb.members, r)
 	}
 	if len(parts) == 0 {
@@ -1040,23 +1115,29 @@ func (tx *Tx) commit() ([]waitPoint, error) {
 	}
 	waits := make([]waitPoint, len(parts))
 	for i, gb := range parts {
-		gb.apply(tx)
 		waits[i] = waitPoint{g: gb.g, seq: gb.b.seq}
 	}
-	if !cross {
-		return waits, nil
-	}
-	if err := db.await(waits); err != nil {
-		return nil, err
-	}
-	for i, gb := range parts {
-		c := &pendingBatch{buf: appendControl(nil, flagTxCommit, txid)}
-		if err := gb.g.reserve(c); err != nil {
+	if cross {
+		if err := db.await(waits); err != nil {
 			return nil, err
 		}
-		waits[i] = waitPoint{g: gb.g, seq: c.seq}
+		marker := appendControl(nil, flagTxCommit, txid)
+		for i, gb := range parts {
+			c := &pendingBatch{buf: marker}
+			if err := gb.g.reserve(c); err != nil {
+				return nil, err
+			}
+			waits[i].seq = c.seq
+		}
+		if err := db.await(waits); err != nil {
+			return nil, err
+		}
+		waits = nil
 	}
-	return nil, db.await(waits)
+	for _, gb := range parts {
+		gb.apply(tx)
+	}
+	return waits, nil
 }
 
 func (gb *groupBatch) encode(tx *Tx, cross bool, txid uint64, parts uint32) {
@@ -1064,18 +1145,26 @@ func (gb *groupBatch) encode(tx *Tx, cross bool, txid uint64, parts uint32) {
 	if cross {
 		size += recordSize(0, txHeaderSize)
 	}
+	refs := 0
 	for _, key := range gb.keys {
 		op := tx.pending[key]
 		size += recordSize(len(key), storedSize(op.kind, op.value))
+		if !op.deleted {
+			refs++
+		}
 	}
-	gb.memberKeys = make([]string, len(gb.members))
-	for j, r := range gb.members {
-		gb.memberKeys[j] = r.recordKey()
-		size += recordSize(len(gb.memberKeys[j]), len(tx.pendingMembers[r].value))
+	for _, r := range gb.members {
+		op := tx.pendingMembers[r]
+		size += recordSize(r.keyLen(), len(op.value))
+		if !op.deleted {
+			refs++
+		}
 	}
 	b := &pendingBatch{buf: make([]byte, 0, size)}
 	if cross {
 		b.buf = appendTxHeader(b.buf, txid, parts)
+	} else {
+		b.refs = make([]overlayRef, 0, refs)
 	}
 	last := len(gb.keys) + len(gb.members) - 1
 	gb.offsets = make([]int64, len(gb.keys))
@@ -1084,7 +1173,7 @@ func (gb *groupBatch) encode(tx *Tx, cross bool, txid uint64, parts uint32) {
 		var flags byte
 		if op.deleted {
 			flags |= flagTombstone
-		} else {
+		} else if !cross {
 			b.refs = append(b.refs, overlayRef{key: key, offset: int64(len(b.buf))})
 		}
 		if i < last {
@@ -1096,17 +1185,17 @@ func (gb *groupBatch) encode(tx *Tx, cross bool, txid uint64, parts uint32) {
 	gb.memberOffsets = make([]int64, len(gb.members))
 	for j, r := range gb.members {
 		op := tx.pendingMembers[r]
-		flags := flagMember
+		var flags byte
 		if op.deleted {
 			flags |= flagTombstone
-		} else {
+		} else if !cross {
 			b.refs = append(b.refs, overlayRef{key: r.key, offset: int64(len(b.buf)), member: &gb.members[j]})
 		}
 		if len(gb.keys)+j < last {
 			flags |= flagMore
 		}
 		gb.memberOffsets[j] = int64(len(b.buf))
-		b.buf = appendRecord(b.buf, flags, 0, gb.memberKeys[j], 0, op.value)
+		b.buf = appendMemberRecord(b.buf, flags, r, op.value)
 	}
 	gb.b = b
 }
@@ -1154,7 +1243,7 @@ func (gb *groupBatch) apply(tx *Tx) {
 		if written {
 			continue
 		}
-		end := gb.memberOffsets[j] + headerSize + int64(len(gb.memberKeys[j])+len(op.value))
+		end := gb.memberOffsets[j] + recordSize(r.keyLen(), len(op.value))
 		start := end - int64(len(op.value))
 		s.addMemberOverlay(r, overlayEntry{fileID: b.df.id, offset: off, value: b.buf[start:end:end]})
 		if b.df.written.Load() >= b.end() {
