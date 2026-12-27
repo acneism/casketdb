@@ -50,34 +50,41 @@ func readLines(r *bufio.Reader, n int) error {
 
 const benchDepth = 64
 
-func pipelinePayload(cmd func(i int) string) []byte {
-	var batch strings.Builder
+type benchBatch struct {
+	data []byte
+	ends [benchDepth]int
+}
+
+func pipelinePayload(cmd func(i int) string) benchBatch {
+	var batch benchBatch
 	for i := range benchDepth {
-		batch.WriteString(cmd(i))
+		batch.data = append(batch.data, cmd(i)...)
+		batch.ends[i] = len(batch.data)
 	}
-	return []byte(batch.String())
+	return batch
+}
+
+func (batch *benchBatch) send(conn net.Conn, r *bufio.Reader, n int) error {
+	if _, err := conn.Write(batch.data[:batch.ends[n-1]]); err != nil {
+		return err
+	}
+	return readLines(r, n)
 }
 
 func benchPipeline(b *testing.B, warm, cmd func(i int) string) {
 	srv, db, addr := startServer(b, b.TempDir())
 	b.Cleanup(func() { stopServer(b, srv, db) })
 	conn, r := benchConn(b, addr)
-	const depth = benchDepth
 	if warm != nil {
-		if _, err := conn.Write(pipelinePayload(warm)); err != nil {
-			b.Fatal(err)
-		}
-		if err := readLines(r, depth); err != nil {
+		batch := pipelinePayload(warm)
+		if err := batch.send(conn, r, benchDepth); err != nil {
 			b.Fatal(err)
 		}
 	}
 	payload := pipelinePayload(cmd)
 	b.ResetTimer()
-	for done := 0; done < b.N; done += depth {
-		if _, err := conn.Write(payload); err != nil {
-			b.Fatal(err)
-		}
-		if err := readLines(r, depth); err != nil {
+	for done := 0; done < b.N; done += benchDepth {
+		if err := payload.send(conn, r, min(benchDepth, b.N-done)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -121,14 +128,15 @@ func BenchmarkServerParallelPipelinedSet(b *testing.B) {
 			if pending < benchDepth {
 				continue
 			}
-			pending = 0
-			if _, err := conn.Write(payload); err != nil {
+			if err := payload.send(conn, r, pending); err != nil {
 				b.Error(err)
 				return
 			}
-			if err := readLines(r, benchDepth); err != nil {
+			pending = 0
+		}
+		if pending > 0 {
+			if err := payload.send(conn, r, pending); err != nil {
 				b.Error(err)
-				return
 			}
 		}
 	})

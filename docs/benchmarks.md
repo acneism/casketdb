@@ -4,7 +4,71 @@ All numbers below were measured on one machine: AMD Ryzen 5 3500U (4 cores, 8 th
 
 ## Pipelined writes on the release candidate
 
-Measured on 2026-12-27 under WSL2, Linux amd64, Go 1.27.5. **Before** is the `dc95a20` working tree with the nightly build changes but without the write optimizations. **After** includes the optimizations in this tree. Both ran with their defaults (four logs, `appendfsync everysec`). Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.
+Measured on 2026-12-27 under WSL2, Linux amd64. **Before** is `43dcfb7`. **After** is the working tree based on that commit with the [paged order index](adr/0015-paged-order-index.md), transaction and pipeline changes. Both used Go 1.27.5, `CGO_ENABLED=0`, four logs and `appendfsync everysec`. Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.
+
+Commands per second, median of three alternating rounds. Each ratio is the median of the three **within-round ratios**, not a quotient of the displayed throughput columns. The last column gives the minimum and maximum observed against Redis.
+
+| Command | Before | After | Redis AOF | After / before | After / Redis | Range vs Redis |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LPUSH | 134,245 | 181,010 | 255,732 | 1.306 | 0.708 | 0.647–0.746 |
+| LPOP | 164,159 | 203,612 | 264,532 | 1.187 | 0.770 | 0.680–0.774 |
+| SADD | 192,369 | 217,064 | 271,302 | 1.130 | 0.800 | 0.732–0.912 |
+| SPOP | 132,038 | 218,602 | 251,989 | 1.737 | 0.827 | 0.820–0.925 |
+| HSET (control) | 117,637 | 149,017 | 199,487 | 1.288 | 0.751 | 0.734–0.782 |
+| ZADD | 42,382 | 83,103 | 89,557 | 1.961 | 0.927 | 0.865–1.045 |
+| ZPOPMIN | 175,171 | 180,804 | 287,050 | 1.093 | 0.662 | 0.555–0.696 |
+| MSET of 10 keys | 27,776 | 29,466 | 48,780 | 1.060 | 0.604 | 0.563–0.650 |
+
+All eight exceeded half of Redis AOF throughput in each of these rounds. This is not a guarantee for other workloads. `ZPOPMIN` was 3.6% slower than the baseline in one round. `MSET` remains the lowest median ratio: it still waits for both cross-log commit phases. Its median reported p99 fell from 207.743 ms to 63.007 ms (Redis: 40.191 ms). For `ZADD` the corresponding figures were 42.335, 29.599 and 22.703 ms; for `SPOP`, 20.815, 8.159 and 10.503 ms.
+
+### Reproducing the pipelined writes
+
+Each round started each server with a new empty directory. The server order was before / Redis / after, after / before / Redis, then Redis / after / before. For each server, run the following once per command in table order, without clearing the database between commands:
+
+```bash
+redis-benchmark -h 127.0.0.1 -p 6379 -n 2000000 -r 1000000 -c 50 -P 16 -d 3 -t lpush --csv
+```
+
+Throughput is two million divided by elapsed monotonic seconds for the whole client invocation. Latency is from `redis-benchmark`. The client and server share the CPU. Random members repeat, so the `SADD` and `ZADD` runs create fewer than two million members. Their corresponding pop runs **include empty replies**. Do not interpret them as two million successful removals.
+
+### Batches without empty pops
+
+On Windows amd64, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server`. This measures a 16-command batch, including the log write and RESP2 encoding, without TCP, parsing or fsync. Members are unique and every pop returns data. Each cell is the before → after median of five interleaved runs using the same harness on both builds. Timing varied: the raw median for three commands rose even though all seven allocated less.
+
+| Command | µs/batch | Bytes/batch | Allocations/batch |
+| --- | ---: | ---: | ---: |
+| MSET | 357.8 → 317.2 | 91,941 → 59,273 | 395 → 224 |
+| LPUSH | 54.8 → 56.9 | 14,282 → 8,173 | 61 → 53 |
+| LPOP | 49.7 → 56.5 | 11,621 → 5,214 | 94 → 70 |
+| SADD | 53.3 → 58.4 | 13,068 → 7,764 | 45 → 37 |
+| SPOP | 93.3 → 70.1 | 11,239 → 6,034 | 81 → 73 |
+| ZADD | 108.8 → 80.7 | 16,206 → 9,643 | 78 → 71 |
+| ZPOPMIN | 67.3 → 65.0 | 11,544 → 4,994 | 145 → 41 |
+
+With the same five-run method, `BenchmarkOrderedUpdate` (100,003 updates) fell from 108 to 8 B/op with or without a change of rank. The median paired speedup was 1.54× without a move and 2.39× with a move. `BenchmarkReadPipeline16/mset` (25,000 batches) used 63.3 → 24.7 µs per pipeline. `BenchmarkFollowerApply/keys=64` (4,096 iterations) used 80,097 → 30,402 B/op and 204 → 132 allocations/op. These are isolated measurements, not TCP or replicated cluster throughput.
+
+### List position index
+
+On 2026-12-28, two Linux amd64 working trees based on `43dcfb7` with Go 1.27.5 and Raft v0.3.12 differed in how they indexed list positions. These measurements preceded the EXEC and batch ACL changes. Alternate the order of the two builds for five pairs, running this once per build per pair:
+
+```bash
+go test -run '^$' -bench '^BenchmarkWriteBatch16$/^lpush$' -benchmem -benchtime=125000x -cpu=8 -count=1 ./internal/server
+```
+
+Each timed operation is **16** parsed `LPUSH hot abc` commands, including log writes and RESP2 encoding, without TCP or a per-batch fsync. Each run grows a fresh list to two million elements. The columns are medians over five runs.
+
+| Position index | ns/batch | Bytes/batch | Allocations/batch |
+| --- | ---: | ---: | ---: |
+| Member map | 31,860 | 8,228 | 53 |
+| [16-slot pages](adr/0016-list-position-index.md) | 17,994 | 5,373 | 54 |
+
+The median paired speedup was **1.77×** (range 1.69–1.96×). The page index allocated fewer bytes, not fewer objects.
+
+Separate TCP runs used the [pipelined write workload](#reproducing-the-pipelined-writes) with Redis 7.2.16 AOF and `everysec` on both servers. Before pages, LPUSH was the only command below half of Redis by median ratio (0.485 across three rounds). With pages, the two complete rounds gave 324,715 vs 388,502 and 314,318 vs 421,591 LPUSH commands/s (0.836 and 0.746). All eight commands exceeded 0.5 in those two rounds. The third round was interrupted and is excluded. These TCP series were not paired with each other and do not establish a speedup on the final release revision.
+
+### Earlier write comparison based on dc95a20
+
+Measured separately on 2026-12-27 under WSL2, Linux amd64, Go 1.27.5. **Before** is the `dc95a20` working tree with the nightly build changes but without the write optimizations. **After** includes the first round of write optimizations, before the paged index. Both ran with their defaults (four logs, `appendfsync everysec`). Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.
 
 Thousands of commands per second, rounded to one decimal place. Each throughput column is the median of three runs. The last two columns are medians of the **within-round ratios**, not ratios of the displayed medians.
 
@@ -21,13 +85,7 @@ Thousands of commands per second, rounded to one decimal place. Each throughput 
 
 `SADD` and `ZPOPMIN` crossed half of Redis's throughput. `MSET`, `LPUSH`, `LPOP`, `SPOP` and `ZADD` did not. In particular, `MSET` still waits for both cross-log commit phases. Its median reported p99 was 180 ms, down from 227 ms, versus 29 ms for Redis. For `ZPOPMIN` it was 10.9 ms, down from 57.0 ms, versus 4.6 ms for Redis.
 
-Each server started with an empty directory for each round. The order was before / Redis / after, after / before / Redis, then Redis / after / before. For each server, run the following once per command, replacing `lpush` in turn with `lpop`, `sadd`, `spop`, `hset`, `zadd`, `zpopmin` and `mset`, in that order, without clearing the database between commands:
-
-```bash
-redis-benchmark -h 127.0.0.1 -p 6379 -n 2000000 -r 1000000 -c 50 -P 16 -d 3 -t lpush --csv
-```
-
-Throughput is two million divided by elapsed monotonic seconds for the whole client invocation. Latency is from `redis-benchmark`. The client and server share the CPU. Random members repeat, so the `SADD` and `ZADD` runs create fewer than two million members. Their corresponding pop runs **include empty replies**. Do not interpret them as the cost of two million successful removals.
+The [method and command order](#reproducing-the-pipelined-writes) were the same. Compare builds within each experiment, not across the two experiments.
 
 For a separate check without empty pops, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server`. This measures a whole 16-command batch, including the log write and RESP2 encoding, without TCP, request parsing or fsync. The set and sorted-set inputs have unique members; every pop must return data. On Windows amd64 the median `ZPOPMIN` batch took 44.5 µs instead of 168.3 µs, with 145 allocations instead of 511. `SPOP` took 61.7 µs instead of 141.8 µs, with 81 allocations instead of 273. These are medians of three runs of each build with the same benchmark harness.
 
@@ -172,6 +230,8 @@ A full run takes about an hour. Shared runners are noisy, so trust only the chan
 
 ## Methodology notes
 
+- Count replies, not batches sent. The Go pipelined server benchmarks send only the requested part of the final 64-command buffer, including each parallel worker's tail. A benchmark iteration there is one command; in `BenchmarkWriteBatch16` it is a batch of 16 commands.
+- For a release comparison, record both commit IDs, Go and Redis versions, allocator, CPU and thread counts, payload, key space, initial cardinality, clients and pipeline depth. Match persistence policies; keep Redis without persistence separate. Measure hot and distributed keys separately, alternate builds and keep the raw runs. Report completed commands/s and p50, p95, p99 and p99.9 where available. Historical runs cannot supply unrecorded percentiles.
 - Fsync time on this machine is bimodal on Windows and varies by 10–30% between runs. Compare two builds with interleaved runs, never runs taken hours apart.
 - WSL2 fsyncs a virtual disk, about 2.5 ms per call, so fsync-bound numbers on Linux here are pessimistic compared to a server with NVMe.
 - Latency percentiles are only meaningful on Linux: the Windows timer is too coarse.
