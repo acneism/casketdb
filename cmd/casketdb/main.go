@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -226,16 +227,16 @@ func run(logger *slog.Logger, cfg config) error {
 	srv := server.New(db, server.Config{MaxBulkLen: cfg.maxBulk, RequirePass: cfg.requirePass, Logger: logger, Replica: rep, TrackLatency: cfg.metricsAddr != "", ProtectedMode: cfg.protected, MaxClients: cfg.maxClients, Timeout: cfg.timeout})
 	lns, err := listen(cfg, logger, srv.AuthRequired())
 	if err != nil {
-		return errors.Join(err, closeStore(rep, db))
+		return errors.Join(err, shutdown(nil, srv, rep, db))
 	}
 	var metrics *http.Server
 	if cfg.metricsAddr != "" {
 		mln, err := net.Listen("tcp", cfg.metricsAddr)
 		if err != nil {
 			for _, ln := range lns {
-				ln.Close()
+				err = errors.Join(err, ln.Close())
 			}
-			return errors.Join(err, closeStore(rep, db))
+			return errors.Join(err, shutdown(nil, srv, rep, db))
 		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +244,7 @@ func run(logger *slog.Logger, cfg config) error {
 			srv.WriteMetrics(w)
 		})
 		metrics = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go func() { _ = metrics.Serve(mln) }()
+		go serveMetrics(logger, metrics, mln)
 		logger.Info("metrics endpoint ready", "url", "http://"+mln.Addr().String()+"/metrics")
 	}
 	serveErr := make(chan error, len(lns))
@@ -256,10 +257,9 @@ func run(logger *slog.Logger, cfg config) error {
 		attrs = append(attrs, key, ln.Addr().String())
 		go func() { serveErr <- srv.Serve(ln) }()
 	}
-	logger.Info("ready to accept connections", attrs...)
-
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	logger.Info("ready to accept connections", attrs...)
 	select {
 	case sig := <-signals:
 		logger.Info("shutting down", "signal", sig.String())
@@ -268,13 +268,8 @@ func run(logger *slog.Logger, cfg config) error {
 			err = nil
 		}
 	}
-	if metrics != nil {
-		metrics.Close()
-	}
-	srv.Close()
-	if cerr := closeStore(rep, db); cerr != nil && err == nil {
-		err = cerr
-	}
+	signal.Stop(signals)
+	err = errors.Join(err, shutdown(metrics, srv, rep, db))
 	if err == nil {
 		logger.Info("bye")
 	}
@@ -293,7 +288,7 @@ func listen(cfg config, logger *slog.Logger, auth bool) ([]net.Listener, error) 
 	var lns []net.Listener
 	fail := func(err error) ([]net.Listener, error) {
 		for _, ln := range lns {
-			ln.Close()
+			err = errors.Join(err, ln.Close())
 		}
 		return nil, err
 	}
@@ -447,13 +442,23 @@ func (cfg config) replicaConfig(logger *slog.Logger) (*replica.Config, error) {
 	}, nil
 }
 
-func closeStore(rep *replica.Node, db *bitcask.DB) error {
-	var err error
+func serveMetrics(logger *slog.Logger, metrics *http.Server, ln net.Listener) {
+	if err := metrics.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("metrics server failed", "err", err)
+	}
+}
+
+func shutdown(metrics *http.Server, srv io.Closer, rep *replica.Node, db io.Closer) error {
 	if rep != nil {
-		err = rep.Close()
+		rep.CancelMembershipWaits()
 	}
-	if cerr := db.Close(); err == nil {
-		err = cerr
+	var metricsErr, repErr error
+	if metrics != nil {
+		metricsErr = metrics.Close()
 	}
-	return err
+	serverErr := srv.Close()
+	if rep != nil {
+		repErr = rep.Close()
+	}
+	return errors.Join(metricsErr, serverErr, repErr, db.Close())
 }

@@ -117,6 +117,8 @@ type Node struct {
 	election         time.Duration
 	logger           *slog.Logger
 	stopped          atomic.Pointer[error]
+	membershipCtx    context.Context
+	cancelMembership context.CancelFunc
 
 	wg sync.WaitGroup
 }
@@ -226,6 +228,7 @@ func open(db *bitcask.DB, cfg Config, tune func(*node.Config)) (*Node, error) {
 	n := &Node{db: db, id: nc.ID, rn: rn, fsm: fsm, reads: cfg.Reads, election: time.Duration(nc.ElectionTicks) * nc.TickInterval, logger: logger}
 	n.unlock = unlock
 	n.maxProposalBytes = 63 << 20
+	n.membershipCtx, n.cancelMembership = context.WithCancel(context.Background())
 	opened = true
 	n.wg.Add(1)
 	go n.watch()
@@ -510,9 +513,16 @@ func (n *Node) Remove(id string) error {
 	})
 }
 
+func (n *Node) CancelMembershipWaits() {
+	n.cancelMembership()
+}
+
 func (n *Node) changeMembers(timeout time.Duration, change func(ctx context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(n.membershipCtx, timeout)
 	defer cancel()
+	if ctx.Err() != nil {
+		return ErrChangeUnknown
+	}
 	return membershipError(change(ctx))
 }
 
@@ -531,6 +541,7 @@ func membershipError(err error) error {
 }
 
 func (n *Node) Close() error {
+	n.CancelMembershipWaits()
 	err := n.rn.Close()
 	n.wg.Wait()
 	return errors.Join(err, n.unlock())

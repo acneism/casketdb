@@ -3,11 +3,14 @@ package main
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"maps"
 	"math"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/acneism/casketdb/internal/bitcask"
+	"github.com/acneism/casketdb/internal/replica"
 	"github.com/acneism/casketdb/internal/testcert"
 )
 
@@ -135,6 +139,57 @@ func TestListen(t *testing.T) {
 		t.Fatalf("TLS handshake with the listener: %v", err)
 	}
 	conn.Close()
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+func TestShutdown(t *testing.T) {
+	db, err := bitcask.Open(t.TempDir(), bitcask.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := replica.Open(db, replica.Config{ID: "n", Peers: map[string]string{"n": "127.0.0.1:0"}, Dir: t.TempDir(), Join: true})
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	serverErr, dbErr := errors.New("server close"), errors.New("database close")
+	srv := closeFunc(func() error {
+		if err := rep.Promote("learner"); !errors.Is(err, replica.ErrChangeUnknown) {
+			t.Errorf("membership change while draining clients: %v, want ErrChangeUnknown", err)
+		}
+		return serverErr
+	})
+	err = shutdown(nil, srv, rep, closeFunc(func() error { return errors.Join(dbErr, db.Close()) }))
+	if !errors.Is(err, serverErr) || !errors.Is(err, dbErr) {
+		t.Fatalf("shutdown lost a close error: %v", err)
+	}
+}
+
+func TestServeMetrics(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	metrics := &http.Server{}
+	serveMetrics(logger, metrics, ln)
+	if !strings.Contains(log.String(), net.ErrClosed.Error()) {
+		t.Fatalf("missing metrics listener failure: %s", log.String())
+	}
+	log.Reset()
+	if err := metrics.Close(); err != nil {
+		t.Fatal(err)
+	}
+	serveMetrics(logger, metrics, ln)
+	if log.Len() != 0 {
+		t.Fatalf("logged a normal metrics shutdown: %s", log.String())
+	}
 }
 
 func TestApplyEnv(t *testing.T) {

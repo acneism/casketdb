@@ -581,4 +581,7 @@ func TestMembershipChanges(t *testing.T) {
 	if s.added == 0 || s.removed == 0 {
 		t.Fatal("membership did not change")
 	}
+	if s.addFailed != 0 || s.remFailed != 0 {
+		t.Fatalf("membership changes exceeded their retry budget; logs in %s", h.dir)
+	}
 }

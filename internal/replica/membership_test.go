@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/acneism/raft"
 	"github.com/acneism/raft/node"
@@ -107,6 +108,51 @@ func TestLearnerAddedBeforeItStarts(t *testing.T) {
 	eventually(t, "the learner to catch up", converged(append(nodes, fresh), "k", "w", 1))
 }
 
+func TestLearnerReplaysOlderMembership(t *testing.T) {
+	nodes := newCluster(t, 3, false)
+	first := leader(t, nodes)
+	must(t, first.node.AddLearner("spare", freeAddr(t)))
+	must(t, first.node.Remove("spare"))
+	for i := range 8 {
+		must(t, put(first, "k", strconv.Itoa(i)))
+	}
+
+	next := &testNode{id: "n3", peers: map[string]string{"n3": freeAddr(t)}, dir: t.TempDir(), join: true}
+	next.tune = func(c *node.Config) {
+		c.MaxSizePerMsg = 64
+		c.MaxInflightMsgs = 1
+		c.CompactEntries = 1 << 16
+	}
+	next.start(t)
+	t.Cleanup(func() { next.stop(t) })
+	nodes = append(nodes, next)
+	must(t, first.node.AddLearner(next.id, next.peers[next.id]))
+	eventually(t, "initial learner to catch up", converged(nodes, "k", "7", 1), clusterState(nodes))
+	must(t, first.node.Promote(next.id))
+	promotion := first.node.Status().Commit
+	eventually(t, "both nodes to apply the promotion", func() bool {
+		return first.node.Status().Applied >= promotion && next.node.Status().Applied >= promotion
+	}, clusterState(nodes))
+	handOver(t, nodes, first, next.id)
+	must(t, put(next, "k", "after transfer"))
+	if next.node.Status().FirstIndex != 1 {
+		t.Fatal("expected an uncompacted log")
+	}
+
+	fresh := joinNode(t, "n4", nodes...)
+	nodes = append(nodes, fresh)
+	must(t, next.node.AddLearner(fresh.id, fresh.peers[fresh.id]))
+	eventually(t, "learner to replay configurations predating the leader", func() bool {
+		return fresh.node.Status().Membership == "learner" && get(fresh, "k") == "after transfer"
+	}, clusterState(nodes))
+	must(t, next.node.Promote(fresh.id))
+	must(t, put(next, "k", "after promotion"))
+	eventually(t, "replication after promotion", converged(nodes, "k", "after promotion", 1), clusterState(nodes))
+	if st := fresh.node.Status(); st.Membership != "voter" || st.SnapshotIndex != 0 {
+		t.Fatalf("expected a voter caught up by replay, got %+v", st)
+	}
+}
+
 func TestLearnersJoinOneAfterAnotherBySnapshot(t *testing.T) {
 	nodes := newCluster(t, 3, false)
 	l := leader(t, nodes)
@@ -149,6 +195,36 @@ func TestLeaderRemovesItself(t *testing.T) {
 	eventually(t, "replication", converged(nodes, "after", "remove", 2))
 	if got := voterIDs(next.node.Members()); slices.Contains(got, l.id) {
 		t.Fatalf("voters still include the removed leader: %v", got)
+	}
+}
+
+func TestCancelMembershipWaits(t *testing.T) {
+	n := newCluster(t, 1, false)[0].node
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- n.changeMembers(10*time.Minute, func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	<-started
+	n.CancelMembershipWaits()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrChangeUnknown) {
+			t.Fatalf("canceled membership change: %v, want ErrChangeUnknown", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("membership wait did not stop on shutdown")
+	}
+	err := n.changeMembers(time.Minute, func(context.Context) error {
+		t.Fatal("started another membership change during shutdown")
+		return nil
+	})
+	if !errors.Is(err, ErrChangeUnknown) {
+		t.Fatalf("membership change during shutdown: %v, want ErrChangeUnknown", err)
 	}
 }
 

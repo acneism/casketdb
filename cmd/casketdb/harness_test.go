@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"flag"
 	"fmt"
 	"math/rand/v2"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -164,11 +166,15 @@ func (h *harness) kill(p *proc) {
 }
 
 func (h *harness) live() []*proc {
+	return h.candidates(false)
+}
+
+func (h *harness) candidates(includeJoining bool) []*proc {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var out []*proc
 	for _, p := range h.procs {
-		if !p.removed && !p.joining {
+		if !p.removed && (includeJoining || !p.joining) {
 			out = append(out, p)
 		}
 	}
@@ -209,7 +215,7 @@ func (h *harness) leaderOf(addr string) string {
 }
 
 func (h *harness) leaderProc() *proc {
-	for _, p := range h.live() {
+	for _, p := range h.candidates(true) {
 		if p.cmd != nil && h.replication(p.client)["raft_state"] == "Leader" {
 			return p
 		}
@@ -291,36 +297,128 @@ func (h *harness) faults(until time.Time) {
 	h.net.heal()
 }
 
-func (h *harness) voters(addr string) []string {
+type memberInfo struct {
+	addr string
+	role string
+}
+
+func (h *harness) members(addr string) map[string]memberInfo {
 	reply, err := h.pool.one(addr, "RAFT", "MEMBERS")
-	if err != nil {
+	items, ok := reply.([]any)
+	if err != nil || !ok || len(items) == 0 {
 		return nil
 	}
-	items, _ := reply.([]any)
-	var ids []string
+	members := make(map[string]memberInfo, len(items))
 	for _, item := range items {
-		if m, ok := item.([]any); ok && len(m) == 3 && m[2] == "voter" {
-			ids = append(ids, m[0].(string))
+		m, ok := item.([]any)
+		if !ok || len(m) != 3 {
+			return nil
+		}
+		id, _ := m[0].(string)
+		address, _ := m[1].(string)
+		role, _ := m[2].(string)
+		if id == "" || address == "" || members[id].role != "" || (role != "voter" && role != "learner") {
+			return nil
+		}
+		members[id] = memberInfo{addr: address, role: role}
+	}
+	return members
+}
+
+func (h *harness) voters(addr string) []string {
+	var ids []string
+	for id, member := range h.members(addr) {
+		if member.role == "voter" {
+			ids = append(ids, id)
 		}
 	}
 	return ids
 }
 
+func (h *harness) changeApplied(args []string) bool {
+	leader := h.leaderProc()
+	if leader == nil {
+		return false
+	}
+	members := h.members(leader.client)
+	member, found := members[args[1]]
+	switch args[0] {
+	case "ADDLEARNER":
+		return member.role == "learner" && member.addr == args[2]
+	case "PROMOTE":
+		return member.role == "voter"
+	case "REMOVE":
+		return members != nil && !found
+	}
+	return false
+}
+
 func (h *harness) changeMembers(args ...string) bool {
 	deadline := time.Now().Add(90 * time.Second)
+	cmd := append([]string{"RAFT"}, args...)
+	var lastErr error
 	for time.Now().Before(deadline) {
-		l := h.leaderProc()
-		if l == nil {
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		_, err := h.pool.oneWithin(l.client, time.Minute, append([]string{"RAFT"}, args...)...)
-		if err == nil || strings.Contains(fmt.Sprint(err), "invalid configuration change") {
-			return true
+		if l := h.leaderProc(); l != nil {
+			_, lastErr = h.pool.oneWithin(l.client, min(time.Minute, time.Until(deadline)), cmd...)
+			if lastErr == nil || h.changeApplied(args) {
+				return true
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	h.t.Logf("%s not confirmed within 90s; last request error: %v", strings.Join(cmd, " "), lastErr)
+	for _, p := range h.candidates(true) {
+		h.t.Logf("%s: %v", p.id, h.replication(p.client))
+	}
 	return false
+}
+
+func TestMembershipRetry(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"ADDLEARNER", "n2", "addr2"}, true},
+		{[]string{"ADDLEARNER", "n2", "other"}, false},
+		{[]string{"PROMOTE", "n1"}, true},
+		{[]string{"PROMOTE", "n2"}, false},
+		{[]string{"PROMOTE", "absent"}, false},
+		{[]string{"REMOVE", "n2"}, false},
+		{[]string{"REMOVE", "absent"}, true},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := newRespPool()
+				defer pool.close()
+				client, server := net.Pipe()
+				pool.put("leader", &respConn{Conn: client, r: bufio.NewReader(client)})
+				go func() {
+					defer server.Close()
+					r := bufio.NewReader(server)
+					for {
+						cmd, err := readReply(r)
+						if err != nil {
+							return
+						}
+						reply := "-ERR raft: invalid configuration change\r\n"
+						switch cmd.([]any)[1] {
+						case "replication":
+							reply = "+raft_state:Leader\r\n"
+						case "MEMBERS":
+							reply = "*2\r\n*3\r\n+n1\r\n+addr1\r\n+voter\r\n*3\r\n+n2\r\n+addr2\r\n+learner\r\n"
+						}
+						if _, err := server.Write([]byte(reply)); err != nil {
+							return
+						}
+					}
+				}()
+				h := harness{t: t, pool: pool, procs: []*proc{{id: "n1", client: "leader", cmd: &exec.Cmd{}}}}
+				if got := h.changeMembers(tc.args...); got != tc.want {
+					t.Errorf("accepted = %v, want %v", got, tc.want)
+				}
+			})
+		})
+	}
 }
 
 func (h *harness) addMember() {
@@ -346,7 +444,10 @@ func (h *harness) addMember() {
 	}
 	h.stats.addFailed++
 	h.t.Logf("adding %s failed, removing it again", p.id)
-	h.changeMembers("REMOVE", p.id)
+	if !h.changeMembers("REMOVE", p.id) {
+		h.stats.remFailed++
+		return
+	}
 	h.retire(p.id)
 }
 

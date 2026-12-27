@@ -315,18 +315,61 @@ func entry(index uint64, kind byte, ops ...bitcask.Op) raft.Entry {
 	return raft.Entry{Index: index, Term: 1, Data: encodeEntry(kind, ops)}
 }
 
+func TestDecodeOpsAppendsOwnedFields(t *testing.T) {
+	want := []bitcask.Op{
+		{Key: strings.Repeat("k", 128), Value: []byte("value"), ExpireAt: -1234},
+		{Key: "table", Kind: bitcask.Table | 4, Value: []byte("gen00000")},
+		{Key: "table", IsMember: true, Member: "a\x00b", Value: []byte{0xff}},
+		{Key: "table", IsMember: true, Delete: true, Value: []byte{}},
+	}
+	var got []bitcask.Op
+	for _, batch := range [][]bitcask.Op{want[:1], nil, want[1:]} {
+		data := encodeEntry(kindOps, batch)
+		var err error
+		got, err = decodeOps(got, data[1:], data[0] == kindTypedOps)
+		must(t, err)
+		clear(data)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %#v, want %#v", got, want)
+	}
+}
+
+func TestDecodeOpsRejectsMalformed(t *testing.T) {
+	data := appendOp(nil, bitcask.Op{Key: "key", ExpireAt: 1234, IsMember: true, Member: "member", Value: []byte("value")}, true)
+	for i := 1; i < len(data); i++ {
+		if _, err := decodeOps(nil, data[:i], true); !errors.Is(err, errEntry) {
+			t.Errorf("cut at %d: got %v, want errEntry", i, err)
+		}
+	}
+	maxUint := append(bytes.Repeat([]byte{0xff}, 9), 1)
+	overflow := append(bytes.Repeat([]byte{0xff}, 9), 2)
+	for name, b := range map[string][]byte{
+		"untyped member":   {kindOps, flagMember, 0, 0, 0},
+		"unknown flag":     {kindTypedOps, 4, 0, 0, 0, 0},
+		"expiry overflow":  append([]byte{kindOps, 0}, overflow...),
+		"length overflow":  append([]byte{kindOps, 0, 0}, overflow...),
+		"truncated length": {kindOps, 0, 0, 0x80},
+		"huge length":      append([]byte{kindOps, 0, 0}, maxUint...),
+	} {
+		if _, err := decodeOps(nil, b[1:], b[0] == kindTypedOps); !errors.Is(err, errEntry) {
+			t.Errorf("%s: got %v, want errEntry", name, err)
+		}
+	}
+}
+
 func FuzzEntry(f *testing.F) {
 	f.Add(false, encodeEntry(kindOps, []bitcask.Op{{Key: "k", Value: []byte("v"), ExpireAt: 5}, {Key: "d", Delete: true}})[1:])
 	f.Add(true, encodeEntry(kindOps, []bitcask.Op{{Key: "h", Value: []byte("fields"), Kind: 1}, {Key: "s", Value: []byte("v")}})[1:])
 	f.Add(true, encodeEntry(kindOps, []bitcask.Op{{Key: "t", Value: []byte("gen00000"), Kind: 0x84}, {Key: "t", Member: "f", IsMember: true, Value: []byte("v")}, {Key: "t", Member: "", IsMember: true, Delete: true}})[1:])
 	f.Add(false, []byte{0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f})
 	f.Fuzz(func(t *testing.T, typed bool, data []byte) {
-		ops, err := decodeOps(bytes.NewReader(data), typed)
+		ops, err := decodeOps(nil, data, typed)
 		if err != nil {
 			return
 		}
 		entry := encodeEntry(kindOps, ops)
-		again, err := decodeOps(bytes.NewReader(entry[1:]), entry[0] == kindTypedOps)
+		again, err := decodeOps(nil, entry[1:], entry[0] == kindTypedOps)
 		if err != nil || !reflect.DeepEqual(again, ops) {
 			t.Fatalf("ops %#v came back as %#v, %v", ops, again, err)
 		}
@@ -516,6 +559,24 @@ func TestApplyKeepsLogOrder(t *testing.T) {
 	}
 	if err := f.Apply([]raft.Entry{{Index: 9, Term: 1, Data: []byte{9}}}); !errors.Is(err, errEntry) {
 		t.Fatalf("malformed entry: %v", err)
+	}
+}
+
+func TestApplyRejectsTruncatedBatch(t *testing.T) {
+	f := testFSM(t, 1)
+	bad := entry(4, kindOps, bitcask.Op{Key: "first"}, bitcask.Op{Key: "last", Value: []byte("cut")})
+	bad.Data = bad.Data[:len(bad.Data)-1]
+	err := f.Apply([]raft.Entry{
+		entry(1, kindOps, bitcask.Op{Key: "before", Value: []byte("ok")}),
+		{Index: 2, Data: []byte{kindSystem, 1}},
+		entry(3, kindOps, bitcask.Op{Key: "pending"}),
+		bad,
+	})
+	if !errors.Is(err, errEntry) {
+		t.Fatalf("got %v, want errEntry", err)
+	}
+	if got := get(&testNode{db: f.db}, "before"); got != "ok" || f.db.Len() != 1 || f.applied.Load() != 0 {
+		t.Fatalf("before = %q, keys = %d, applied = %d", got, f.db.Len(), f.applied.Load())
 	}
 }
 

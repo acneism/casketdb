@@ -96,6 +96,16 @@ Changes go one at a time and run on the leader. A second change while one is in 
 
 Once the Raft log has been compacted, a new learner catches up from a snapshot. The leader takes one when a follower first needs it, and takes a new one when the latest snapshot predates a member, so learners added one after another all catch up.
 
+### Learner replay in Raft v0.3.11
+
+**Fixed for new joins in [Raft v0.3.12](https://github.com/acneism/raft/tree/v0.3.12).** A fresh node applies the log in order but keeps its initial connections until it reaches a configuration that includes its own ID. Earlier configurations do not replace the joining node's peer list or become its saved membership.
+
+With v0.3.11, a learner replaying the log in several messages could install a peer list from before the current leader joined. It would then close the connection to the leader and reject reconnections. The leader still lists the learner in `RAFT MEMBERS`, but its `match` stops advancing. The joining node may report `raft_membership:none`, a fixed `raft_applied_index` and `rejected a connection from an unknown node` for the leader.
+
+To reproduce on a disposable cluster, record a membership change, write several MiB, then add and promote a new node. Transfer leadership to that node while `raft_first_index` is still 1. Add a second learner and check that it applies the entire log, reaches `learner` and can be promoted. A successful snapshot installation does not exercise this path. See the [original failure](release.md#learner-replay-blocker) and the [v0.3.12 test results](release.md#verification-with-raft-v0312).
+
+An upgrade does not rewrite a peer list already saved by v0.3.11. Do not count a stalled learner as a voter or delete its data on the assumption that `RAFT PROMOTE` failed. Check `RAFT MEMBERS` on the current leader before any further change. If the node is still a learner and cannot catch up, follow the [node replacement procedure](#removing-a-node) with a new ID and empty directories. A longer client timeout does not restore a dropped peer.
+
 ### Removing a node
 
 ```bash
@@ -107,6 +117,8 @@ Then **stop the removed node** and delete its directories. A removed node learns
 To replace a failed node, remove it and add a new one with a new id and an empty directory.
 
 ### If a change is interrupted
+
+On shutdown the server cancels membership waits before waiting for client handlers to exit, rather than waiting up to ten minutes for a learner to catch up. Cancellation only stops waiting: it does not undo a change already submitted to Raft. If the connection closes without a reply, check `RAFT MEMBERS` on the current leader before retrying.
 
 If the leader changes or loses its majority while a change is in progress, the command returns `ERR replica: the membership change was interrupted and may or may not be applied, check RAFT MEMBERS`. Check `RAFT MEMBERS` on the new leader and repeat the command if needed. Repeating a change that was applied returns an error such as `n4 is already a member`.
 

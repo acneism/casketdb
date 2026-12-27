@@ -75,6 +75,57 @@ func TestLeaderReplicatesExpiry(t *testing.T) {
 	}, clusterState(nodes))
 }
 
+func TestExpiryClockJumps(t *testing.T) {
+	start := time.Unix(10000, 0)
+	clocks := make(map[*testNode]*clock.Manual)
+	nodes := newCluster(t, 3, false, func(tn *testNode) {
+		clocks[tn] = clock.NewManual(start)
+		tn.now = clocks[tn].Now
+		tn.reads = ReadLinearizable
+	})
+	l := leader(t, nodes)
+	f := follower(nodes, l)
+	deadline := start.Add(time.Minute).UnixMilli()
+	meta := []byte("gen00001")
+	pos := bitcask.ListMember(-1)
+	must(t, l.node.Update(bitcask.Keys("queue", "temporary"), func(tx *bitcask.Tx) error {
+		tx.PutKind("queue", bitcask.Table|bitcask.ListKind, meta, deadline)
+		tx.PutMember("queue", pos, []byte("item"))
+		tx.Put("temporary", []byte("live"), deadline)
+		return nil
+	}))
+	eventually(t, "initial deadlines", converged(nodes, "temporary", "live", 2))
+	clocks[f].Advance(time.Hour)
+	if get(f, "temporary") != "" || get(l, "temporary") != "live" {
+		t.Fatal("read visibility did not follow each node's clock")
+	}
+	must(t, f.db.Merge())
+	clocks[f].Advance(-time.Hour)
+	if get(f, "temporary") != "live" {
+		t.Fatal("fast follower discarded an unexpired key during merge")
+	}
+	clocks[f].Advance(time.Hour)
+	must(t, l.node.Update(bitcask.Keys("queue"), func(tx *bitcask.Tx) error {
+		tx.PutKind("queue", bitcask.Table|bitcask.ListKind, meta, 0)
+		return nil
+	}))
+	must(t, f.node.View(bitcask.Keys("queue"), func(tx *bitcask.Tx) error {
+		v, ok, err := tx.GetMember("queue", pos)
+		if err == nil && (!ok || string(v) != "item") {
+			t.Fatalf("lost persisted list position on fast follower: %q", v)
+		}
+		return err
+	}))
+	clocks[l].Advance(time.Hour)
+	eventually(t, "replicated expiry on slow voter", converged(nodes, "temporary", "", 1), clusterState(nodes))
+	for _, c := range clocks {
+		c.Advance(-2 * time.Hour)
+	}
+	if !converged(nodes, "temporary", "", 1)() {
+		t.Fatal("a committed expiry reappeared after a backward clock jump")
+	}
+}
+
 func TestRefusesBootstrapWithoutRaftState(t *testing.T) {
 	for _, name := range []string{"keys", "system", "durable index"} {
 		t.Run(name, func(t *testing.T) {

@@ -60,7 +60,7 @@ func newBitcaskFSM(db *bitcask.DB, dir string) (*bitcaskFSM, error) {
 }
 
 func (f *bitcaskFSM) Apply(ents []raft.Entry) error {
-	var ops []bitcask.Op
+	ops := make([]bitcask.Op, 0, len(ents))
 	var upTo uint64
 	flush := func() error {
 		if len(ops) == 0 {
@@ -70,7 +70,7 @@ func (f *bitcaskFSM) Apply(ents []raft.Entry) error {
 		ops, upTo = ops[:0], 0
 		return err
 	}
-	for _, e := range ents {
+	for i, e := range ents {
 		if e.Type != raft.EntryNormal {
 			continue
 		}
@@ -79,11 +79,15 @@ func (f *bitcaskFSM) Apply(ents []raft.Entry) error {
 		}
 		switch e.Data[0] {
 		case kindOps, kindTypedOps:
-			decoded, err := decodeOps(bytes.NewReader(e.Data[1:]), e.Data[0] == kindTypedOps)
+			var err error
+			ops, err = decodeOps(ops, e.Data[1:], e.Data[0] == kindTypedOps)
 			if err != nil {
 				return err
 			}
-			ops = append(ops, decoded...)
+			if i == 0 && len(ops) > 1 && len(ops) < 4096 {
+				count := min(len(ents), 4096/len(ops))
+				ops = slices.Grow(ops, (count-1)*len(ops))
+			}
 			upTo = e.Index
 		case kindFlush:
 			if err := flush(); err != nil {
@@ -288,18 +292,6 @@ func encodeEntry(kind byte, ops []bitcask.Op) []byte {
 	return b
 }
 
-func decodeOps(body *bytes.Reader, typed bool) ([]bitcask.Op, error) {
-	var ops []bitcask.Op
-	for body.Len() > 0 {
-		op, err := readOp(body, typed)
-		if err != nil {
-			return nil, errEntry
-		}
-		ops = append(ops, op)
-	}
-	return ops, nil
-}
-
 func appendOp(b []byte, op bitcask.Op, typed bool) []byte {
 	var flags byte
 	if op.Delete {
@@ -323,36 +315,56 @@ func appendOp(b []byte, op bitcask.Op, typed bool) []byte {
 	return append(b, op.Value...)
 }
 
-func readOp(r *bytes.Reader, typed bool) (bitcask.Op, error) {
-	flags, err := r.ReadByte()
-	if err != nil {
-		return bitcask.Op{}, err
-	}
-	op := bitcask.Op{Delete: flags&flagDelete != 0, IsMember: typed && flags&flagMember != 0}
+func decodeOps(ops []bitcask.Op, b []byte, typed bool) ([]bitcask.Op, error) {
+	header, allowed := 1, flagDelete
 	if typed {
-		kind, err := r.ReadByte()
-		if err != nil {
-			return op, unexpected(err)
+		header, allowed = 2, flagDelete|flagMember
+	}
+	for len(b) > 0 {
+		flags := b[0]
+		if len(b) < header || flags&^allowed != 0 {
+			return nil, errEntry
 		}
-		op.Kind = bitcask.Kind(kind)
-	}
-	if op.ExpireAt, err = binary.ReadVarint(r); err != nil {
-		return op, unexpected(err)
-	}
-	key, err := readField(r)
-	if err != nil {
-		return op, err
-	}
-	op.Key = string(key)
-	if op.IsMember {
-		member, err := readField(r)
-		if err != nil {
-			return op, err
+		op := bitcask.Op{Delete: flags&flagDelete != 0, IsMember: flags&flagMember != 0}
+		if typed {
+			op.Kind = bitcask.Kind(b[1])
 		}
-		op.Member = string(member)
+		expireAt, n := binary.Varint(b[header:])
+		if n <= 0 {
+			return nil, errEntry
+		}
+		op.ExpireAt = expireAt
+		key, rest, ok := cutOpField(b[header+n:])
+		if !ok {
+			return nil, errEntry
+		}
+		if op.IsMember {
+			var member []byte
+			member, rest, ok = cutOpField(rest)
+			if !ok {
+				return nil, errEntry
+			}
+			op.Member = string(member)
+		}
+		value, next, ok := cutOpField(rest)
+		if !ok {
+			return nil, errEntry
+		}
+		op.Key = string(key)
+		op.Value = bytes.Clone(value)
+		ops = append(ops, op)
+		b = next
 	}
-	op.Value, err = readField(r)
-	return op, err
+	return ops, nil
+}
+
+func cutOpField(b []byte) (field, rest []byte, ok bool) {
+	n, k := binary.Uvarint(b)
+	if k <= 0 || n > uint64(len(b)-k) {
+		return nil, nil, false
+	}
+	end := k + int(n)
+	return b[k:end:end], b[end:], true
 }
 
 func readField(r *bytes.Reader) ([]byte, error) {
