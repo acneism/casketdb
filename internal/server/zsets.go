@@ -670,10 +670,7 @@ func zremRange(by int) txFunc {
 		if err != nil {
 			return nil, err
 		}
-		for _, it := range items {
-			z.del([]byte(it.member))
-		}
-		z.store()
+		z.removeItems(items)
 		return intReply(len(items)), nil
 	}
 }
@@ -686,11 +683,21 @@ var (
 
 func (c *collection) pop(count int64, highest bool) ([]zitem, error) {
 	items, err := c.query(zquery{byRank: true, stop: count - 1, reverse: highest})
+	if err == nil {
+		c.removeItems(items)
+	}
+	return items, err
+}
+
+func (c *collection) removeItems(items []zitem) {
 	for _, it := range items {
-		c.del([]byte(it.member))
+		if c.table {
+			c.delMember(it.member)
+		} else {
+			c.del([]byte(it.member))
+		}
 	}
 	c.store()
-	return items, err
 }
 
 func zpop(highest bool) txFunc {

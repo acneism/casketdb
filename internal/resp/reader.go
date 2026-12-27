@@ -34,6 +34,8 @@ type Reader struct {
 	br      *bufio.Reader
 	maxBulk int
 	slab    []byte
+	ready   int
+	bulks   [32]struct{ start, end int }
 }
 
 func NewReader(r io.Reader, maxBulk int) *Reader {
@@ -53,38 +55,92 @@ func (r *Reader) Watch() error {
 }
 
 func (r *Reader) Ready() bool {
+	if r.ready != 0 {
+		return true
+	}
+	if r.br.Buffered() == 0 {
+		return false
+	}
 	b, _ := r.br.Peek(r.br.Buffered())
-	line, rest, ok := bytes.Cut(b, []byte{'\n'})
-	if !ok {
+	line, rest := cutLine(b)
+	if line == nil {
 		return false
 	}
 	if len(line) == 0 || line[0] != '*' {
 		return true
 	}
-	n, ok := parseInt(bytes.TrimSuffix(line[1:], []byte{'\r'}))
-	if !ok {
+	n, ok := parseInt(line[1:])
+	if !ok || n <= 0 || n > maxArgs {
 		return true
 	}
-	for range n {
-		if line, rest, ok = bytes.Cut(rest, []byte{'\n'}); !ok {
+	for i := range n {
+		line, rest = cutLine(rest)
+		if line == nil {
 			return false
 		}
 		if len(line) == 0 || line[0] != '$' {
 			return true
 		}
-		size, ok := parseInt(bytes.TrimSuffix(line[1:], []byte{'\r'}))
-		if !ok || size < 0 {
+		size, ok := parseInt(line[1:])
+		if !ok || size < 0 || size > r.maxBulk {
 			return true
 		}
-		if len(rest) < size+2 {
+		if size > len(rest)-2 {
 			return false
 		}
+		if rest[size] != '\r' || rest[size+1] != '\n' {
+			return true
+		}
+		if i < len(r.bulks) {
+			start := len(b) - len(rest)
+			r.bulks[i].start, r.bulks[i].end = start, start+size
+		}
 		rest = rest[size+2:]
+	}
+	if n <= len(r.bulks) {
+		r.ready = n
 	}
 	return true
 }
 
+func cutLine(b []byte) (line, rest []byte) {
+	i := bytes.IndexByte(b, '\n')
+	if i < 0 {
+		return nil, nil
+	}
+	return trimCR(b[:i]), b[i+1:]
+}
+
+func trimCR(line []byte) []byte {
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		return line[:n-1]
+	}
+	return line
+}
+
+func (r *Reader) readReady(n int) ([][]byte, error) {
+	end := r.bulks[n-1].end + 2
+	b, err := r.br.Peek(end)
+	if err != nil {
+		return nil, err
+	}
+	args := make([][]byte, n)
+	for i, span := range r.bulks[:n] {
+		size := span.end - span.start
+		args[i] = r.alloc(max(1, size))[:size:size]
+		copy(args[i], b[span.start:span.end])
+	}
+	_, err = r.br.Discard(end)
+	return args, err
+}
+
 func (r *Reader) ReadCommand() ([][]byte, error) {
+	if n := r.ready; n > 0 {
+		r.ready = 0
+		if !r.Unauthenticated {
+			return r.readReady(n)
+		}
+	}
 	line, err := r.readLine()
 	if err != nil {
 		return nil, err
@@ -153,11 +209,7 @@ func (r *Reader) readLine() ([]byte, error) {
 	if len(line) > maxInline {
 		return nil, &ProtocolError{"too big inline request"}
 	}
-	line = line[:len(line)-1]
-	if n := len(line); n > 0 && line[n-1] == '\r' {
-		line = line[:n-1]
-	}
-	return line, nil
+	return trimCR(line[:len(line)-1]), nil
 }
 
 func (r *Reader) readBulk(n int) ([]byte, error) {

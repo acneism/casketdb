@@ -167,16 +167,22 @@ func (c *collection) setMember(member string, value []byte, found bool) {
 }
 
 func (c *collection) del(field []byte) bool {
-	var deleted bool
 	if c.table {
-		if deleted = c.tx.DeleteMember(c.key, string(field)); deleted {
-			c.count--
-		}
-	} else {
-		c.blob, deleted = c.blob.del(field)
+		return c.delMember(string(field))
 	}
+	var deleted bool
+	c.blob, deleted = c.blob.del(field)
 	c.dirty = c.dirty || deleted
 	return deleted
+}
+
+func (c *collection) delMember(member string) bool {
+	if !c.tx.DeleteMember(c.key, member) {
+		return false
+	}
+	c.count--
+	c.dirty = true
+	return true
 }
 
 func (c *collection) each(values bool, fn func(field, value []byte)) error {

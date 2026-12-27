@@ -153,7 +153,7 @@ func cmdSPop(tx *bitcask.Tx, args [][]byte) (reply, error) {
 		if err != nil || !found {
 			return nilReply, err
 		}
-		s.del([]byte(member))
+		s.delMember(member)
 		s.store()
 		return bulkReply(member), nil
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 
 	"github.com/acneism/casketdb/internal/bitcask"
+	"github.com/acneism/casketdb/internal/resp"
 )
 
 type batchFunc func(*bitcask.Tx, []queued) (arrayReply, error)
@@ -37,9 +38,11 @@ func planBatch(batch []queued) (bitcask.Scope, batchFunc) {
 		return scope, runQueue
 	}
 	nkeys := len(batch)
+	mset := first.cmd.name == "mset"
 	if first.cmd.keys == pairs {
 		nkeys = 0
 		for i := range batch {
+			mset = mset && batch[i].cmd.name == "mset" && len(batch[i].args)%2 == 1
 			if batch[i].cmd.keys == pairs {
 				nkeys += len(batch[i].args) / 2
 			} else {
@@ -59,7 +62,26 @@ func planBatch(batch []queued) (bitcask.Scope, batchFunc) {
 	if single {
 		scope = scope.Independent()
 	}
+	if mset {
+		return scope, msetBatch(keys)
+	}
 	return scope, runQueue
+}
+
+func msetBatch(keys []string) batchFunc {
+	return func(tx *bitcask.Tx, batch []queued) (arrayReply, error) {
+		out := make(arrayReply, len(batch))
+		k := 0
+		for i := range batch {
+			args := batch[i].args
+			for j := 2; j < len(args); j += 2 {
+				tx.Put(keys[k], args[j], 0)
+				k++
+			}
+			out[i] = okReply
+		}
+		return out, nil
+	}
 }
 
 func sameWrite(batch []queued) bool {
@@ -147,11 +169,11 @@ func runZSetBatch(tx *bitcask.Tx, batch []queued) (arrayReply, error) {
 		if err != nil {
 			return nil, err
 		}
-		pairs := itemsReply(items, true)
 		for i := range out {
-			out[i] = arrayReply{}
 			if i < len(items) {
-				out[i] = pairs[i*2 : i*2+2]
+				out[i] = &items[i]
+			} else {
+				out[i] = arrayReply(nil)
 			}
 		}
 		return out, nil
@@ -172,6 +194,12 @@ func runZSetBatch(tx *bitcask.Tx, batch []queued) (arrayReply, error) {
 	}
 	z.store()
 	return out, nil
+}
+
+func (it *zitem) writeTo(w *resp.Writer) {
+	w.Array(2)
+	w.BulkString(it.member)
+	w.Double(formatScore(keyScore(it.score)))
 }
 
 func popReplies(items [][]byte, n int) arrayReply {
