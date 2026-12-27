@@ -31,6 +31,7 @@ jobs:
       - uses: golang/govulncheck-action@v1
         with:
           repo-checkout: false
+          cache: false # setup-go already restored the module cache above
 
   test:
     strategy:

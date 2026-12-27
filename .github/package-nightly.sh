@@ -25,6 +25,8 @@ while read -r dep dir; do
     cp "$dir/NOTICE" "$work/licenses/$dep/"
   fi
 done < "$work/deps"
+# Go's module cache can leave nested license directories read-only in every copy.
+chmod -R u+w "$work/licenses"
 
 for os in windows linux darwin; do
   for arch in amd64 arm64; do

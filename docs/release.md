@@ -12,6 +12,14 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Checks on 34f129e — 2026-12-28
+
+[CI](https://github.com/acneism/casketdb/actions/runs/52180538528) passed all eight jobs, including native Linux, macOS and Windows tests, the Linux race suite, Redis differential and a TLS container restart on the same volume. Linux coverage was 87.7% for Bitcask, 88.9% for replica and 88.2% for server. The vulnerability scan passed despite a warning when it tried to restore the Go cache a second time.
+
+[Nightly](https://github.com/acneism/casketdb/actions/runs/52180538487) **failed during packaging**. The runner could not remove read-only license directories copied from the Go module cache. No artifact was uploaded. The vulnerability scan, all five ten-minute fuzz targets and all three fault scenarios passed. Porcupine accepted all 15 epochs (11,831,429 completed operations and 1,320 with unknown outcomes left open). The membership test confirmed 195 additions and 193 removals with no failures.
+
+A separate Linux rehearsal used clean builds of `43dcfb7` and `34f129e` with generated data. Both read independent copies of a standalone database after `SIGKILL` following acknowledged writes. On a restored four-voter cluster, one learner caught up by log replay and another by snapshot at index 139,295. All 139,264 increments were unique and consecutive. After a leadership transfer, membership changes, `SAVE` and restart, the three remaining voters agreed on membership, the counter, collection contents, a binary value, TTL, users and a function. The old build restored a separate copy of the original backup. This does not replace a rehearsal with the target workload.
+
 ## Audit follow-up — 2026-12-28
 
 The audit covered `7ff6bf9`. These follow-up checks used the local candidate based on `43dcfb7`, including Raft v0.3.12, the list position index and the subsequent fixes. This is separate from both the earlier working-tree runs below and the checks required on a release commit.
