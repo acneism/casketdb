@@ -23,7 +23,10 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Changed
 
-- Pipelined list, set and sorted-set writes on one key share collection metadata and return a separate reply for each command. The sorted-set index stores a member's log position and ordering node together. Member records keep their existing layout and checksum.
+- Pipelined list, set and sorted-set writes on one key share collection metadata and return a separate reply for each command. Valid `MSET` batches reuse extracted keys. The RESP reader reuses checked argument boundaries for small buffered requests.
+- Large lists index [16 positions per page](docs/adr/0016-list-position-index.md) instead of retaining a separate string key per element. Existing data and snapshots need no conversion.
+- Large sorted sets and streams use a [paged in-memory index](docs/adr/0015-paged-order-index.md) for ranks and ranges. `OBJECT ENCODING`, stored records and checksums are unchanged. Sparse unordered member maps shrink after large deletions.
+- Transactions stage changes in first-touch order, indexing larger batches. Active data-file mirrors grow in 64 KiB blocks. Raft decodes operations directly into the apply batch without borrowing the entry's data.
 - Large writes select shards with a bitmap. Cross-log transactions, including `MSET`, still hold all shard locks through both commit phases but no longer build temporary read overlays.
 - Repeating `SADD` with only existing members no longer writes the key or invalidates `WATCH`.
 - Builds and the Docker builder now use Go 1.27.5 or newer for standard-library security fixes. Go source and module files use LF on Windows too.
@@ -32,11 +35,18 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 - A transaction that touches a key outside the shards it locked runs again with every shard locked. Only scripts can do that.
 - `SYSTEM` may hold function libraries without users. `-requirepass` is ignored only once users are stored in it.
 - A pipeline of commands that each touch one key, such as SET or LPUSH, no longer commits across logs in two phases. Each log's part commits on its own, and the shard locks are released before the write instead of after it. Such a pipeline is not atomic across a process crash, as in Redis; MULTI/EXEC and commands with several keys still are. Power loss is different: cross-log atomicity requires `appendfsync always`. See [how a write reaches disk](docs/persistence.md#how-a-write-reaches-disk).
-- A transaction over several shards no longer waits for a busy shard while it holds the others. It releases them, waits for that shard, and tries again; after four rounds it falls back to locking in order.
+- Ordinary transactions over several shards release their locks on contention, wait for the busy shard and retry up to four times before locking in order. Writes naming at least 128 distinct shards take turns acquiring their locks in order, releasing the admission mutex before execution.
 - Together, on four clients pipelining SET, these changes raised throughput by 10–30% and cut the 99th percentile latency from about 0.5 s to about 70 ms on the benchmark machine. At full load the median rose from about 3 ms to 8 ms, as the wait is now shared out evenly instead of falling on a few unlucky batches.
 
 ### Fixed
 
+- Recheck command and key permissions at EXEC and before applying a buffered write batch. An already queued command that lost permission returns `NOPERM` without executing or registering tracked reads; permitted neighbors still run.
+- Stop accepting writes after a failed log rotation, including a failure while reserving a cross-log commit marker. Restart and check the outcome before retrying.
+- Flush complete replies before waiting for the rest of a partial pipelined command. Reject pipelined writes from RESP2 subscribers just like individual writes.
+- Fail the whole transaction on an error reading a member's collection generation rather than committing or proposing a partial change.
+- Cancel Raft membership waits on shutdown instead of waiting up to ten minutes for a learner. Report combined close errors and unexpected failures of the metrics listener.
+- Upgrade `github.com/acneism/raft` to `v0.3.12`. A [new learner replaying older configurations](docs/replication.md#learner-replay-in-raft-v0311) no longer drops the current leader before it reaches its own membership entry.
+- Verify ambiguous membership changes against the leader's member list in fault tests. Fail on exhausted retries even when Porcupine accepts the history.
 - [Replicate expiry deletes from the leader](docs/adr/0014-replicated-expiry.md). A delayed PERSIST or TTL extension no longer loses collection members on a follower after a restart, merge or snapshot. Standalone expiry also invalidates tracked keys.
 - Check the file list, record checksums, `SYSTEM` and durable index before clearing a snapshot target. Reads during installation return `TRYAGAIN` instead of exposing a partial copy.
 - Do not discard valid records following a damaged checksum or length during tail repair. Fall back to the data file for incomplete hints and reject misplaced log records. Sync writes that displaced records during merge before publishing the swap. Report previous data log failures on `SAVE` and shutdown.

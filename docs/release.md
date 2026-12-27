@@ -12,9 +12,67 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Audit follow-up — 2026-12-28
+
+The audit covered `7ff6bf9`. These follow-up checks used the local candidate based on `43dcfb7`, including Raft v0.3.12, the list position index and the subsequent fixes. This is separate from both the earlier working-tree runs below and the checks required on a release commit.
+
+- Before the ACL fix, the new tests showed that EXEC ran a revoked command, MSET wrote both keys after access to the second was revoked, denied keys were tracked and buffered writes retained stale privileges. The RESP2 subscriber restriction was already present in the working tree. After the fix, comparisons with an isolated Redis 7.2.16 matched the EXEC replies for a revoked SET followed by an allowed INCR, a revoked second key of MSET, and both errors for two pipelined SETs on a RESP2 subscriber. Tests also cover RESP3, partial frames, UNWATCH, scripts, functions and a concurrent ACL change at transaction entry.
+- A failed file rotation while reserving the second commit marker previously allowed a later write. A filesystem error at this point now stops writes until restart. Tests also close the data file before write or sync, cut cross-log list records, merge and reopen. Three in-process Raft nodes with independent manual clocks check forward and backward jumps, follower merge, removing a deadline and replicated expiry. These are not tests of physical device loss, power cuts or clock changes on the host.
+- Go 1.27.5 on Windows amd64 and Linux amd64 (WSL2): formatting, module checks, vet, build, tests with coverage, golangci-lint and govulncheck passed locally. Bitcask coverage was 87.7% on Windows and 87.9% on Linux; replica 88.9% and server 88.2% on both. The Linux race suite passed. The targeted ACL and pipeline tests passed 20 ordinary and 10 race runs on Linux.
+- The differential test passed 50,000 operations per seed (1, 97 and 1234) on disposable Redis 7.2.16. The Linux build read a standalone backup from `43dcfb7`. After `SIGKILL` following acknowledged MSETs without `SAVE`, both builds read independent copies of the recovered data, including 2,560 new keys, collection contents, TTLs, ranks and a 262,400-byte value.
+
+## Verification with Raft v0.3.12
+
+On 2026-12-28 the working tree based on `43dcfb7` used the published [Raft v0.3.12](https://github.com/acneism/raft/tree/v0.3.12) without a workspace or `replace`. Both the [commit](https://github.com/acneism/raft/actions/runs/52162528696) and [tag](https://github.com/acneism/raft/actions/runs/52163151300) passed Raft CI. These are **not** CI runs for CasketDB. The [release gates](#release-gates) still apply.
+
+`TestLearnerReplaysOlderMembership` failed with v0.3.11, then passed five consecutive times on each of Windows and Linux with v0.3.12. The test forces a leadership transfer and replays the log in small messages. It requires the new learner to become a voter without a snapshot and replicate a later write.
+
+- Go 1.27.5, amd64: `go vet`, build and all packages with coverage passed on Windows and Linux (Ubuntu 24.04 under WSL2). Bitcask coverage was 86.8% on Windows and 86.9% on Linux. Replica reached 88.9% and server 88.1% on both. Linux `go test -race ./...`, formatting, module checks, golangci-lint and govulncheck passed. The source and module files matched across systems. `go version -m` confirmed v0.3.12 in both servers and the Linux fault harness.
+- The differential test passed against disposable Redis 7.2.16 for seeds 1, 97 and 1234, 50,000 commands per seed. All five fuzz targets passed ten minutes each (4,189,012 executions). Both the old and updated binaries read separate copies of the standalone database after `SIGKILL` following an acknowledged `MSET` without `SAVE`. The checks covered lists, sets, sorted-set scores and ranks, streams, TTLs, a binary value and 2,560 new keys. A process crash is not a power failure.
+- All six local nightly archives passed SHA-256, version, architecture, dependency and license checks. The Windows amd64 archive passed 307,200 pipelined list, set and sorted-set commands without missing or duplicate members. The Linux amd64 archive passed TLS 1.3, AUTH, ACL, TTL, stored function, `INFO` and metrics checks across restart without the bootstrap password. These archives identify the parent commit of a modified checkout. This did not test the container image or run a macOS binary.
+
+Each Linux cluster test below ran for ten minutes. Porcupine accepted all 15 epochs (3,015,738 completed operations). The 1,442 operations with unknown outcomes stayed open in their histories. The membership run also required every requested change to be confirmed within the retry budget.
+
+| Scenario | Completed | Unknown outcome | Result |
+| --- | ---: | ---: | --- |
+| Membership | 886,617 | 215 | 188 added, 187 removed, no failures |
+| Linearizable reads | 957,065 | 629 | 155 kills, 143 partitions, 48/69 transfers |
+| Lease reads | 1,172,056 | 598 | 126 kills, 167 partitions, 63/80 transfers |
+
+Separate copies of one four-voter backup reproduced the v0.3.11 stall at index 7 of 28. With v0.3.12 the learner reached 28 by replay and was promoted. All 139,264 `INCR` results from 64 clients were unique and consecutive. Another learner installed the snapshot at 139,295, was promoted and took leadership. After removing two voters, `SAVE` and a full restart, all three remaining voters agreed on the counter, sorted set, hash, binary value, TTL, ACL and stored function. The `43dcfb7` binary restored the original four voters from an independent backup copy. This used generated data, not a production workload.
+
+## Local verification on 43dcfb7 — 2026-12-27
+
+**Historical failure:** the working tree based on `43dcfb7` failed the membership test with `github.com/acneism/raft v0.3.11` from `go.mod`. The [learner replay experiment](#learner-replay-blocker) used a different build. See the [v0.3.12 verification](#verification-with-raft-v0312) for the subsequent fix.
+
+- Go 1.27.5, amd64: `go vet`, build and all packages with coverage passed on Windows and Linux (Ubuntu 24.04 under WSL2). On both, coverage was 86.7% for Bitcask, 88.9% for replica and 88.1% for server. The source and module files matched. Linux `go test -race ./...`, formatting, module checks, golangci-lint and govulncheck passed.
+- The differential test passed against disposable Redis 7.2.16 for seeds 1, 97 and 1234, 50,000 commands each. All five fuzz targets passed ten minutes each (6,578,321 executions). All eight [pipelined writes](benchmarks.md#pipelined-writes-on-the-release-candidate) exceeded half the throughput of Redis AOF in each of three rounds.
+- A `43dcfb7` binary populated a list, a set and a sorted set with 8,192 elements each, a stream with 2,048 entries, TTLs and a 262,400-byte value. The new server read both an offline backup and the original, updated and removed members, changed the value and wrote 2,560 keys through `MSET`. After `SIGKILL` following the last reply, without a final `SAVE`, both binaries read independent copies of the crash image. All keys, remaining members, scores, ranks, stream entries, TTLs and the binary value matched. This tests a process crash, not power loss or an in-place downgrade.
+- All six local nightly archives passed checks for SHA-256, build metadata, target, licenses, notices and Unix executable modes. The Windows amd64 archive passed 51,200 commands each of `LPUSH`, `LPOP`, `SADD`, `SPOP`, `ZADD` and `ZPOPMIN` with 50 clients and pipeline depth 16. Every member came back once with the expected score where applicable; no empty key remained. The Linux amd64 archive passed TLS 1.3, AUTH, ACL, TTL, stored function, `INFO` and metrics checks before and after a clean restart without the bootstrap password. This was not a container test. The local archives identify the parent commit of a modified checkout.
+
+### Learner replay blocker
+
+Each Linux run below injected faults or changed membership for ten minutes. Porcupine accepted all five epochs in each run. An operation with an unknown outcome stays open in the history; it is not a failed history. The membership test also checks whether the requested changes complete.
+
+| Raft build | Scenario | Completed | Unknown outcome | Result |
+| --- | --- | ---: | ---: | --- |
+| v0.3.11 | Linearizable reads | 764,985 | 567 | 156 kills, 135 partitions, 59/73 transfers |
+| v0.3.11 | Lease reads | 866,253 | 547 | 156 kills, 127 partitions, 67/87 transfers |
+| v0.3.11 | Membership, original harness | 1,040,298 | 190 | Reported pass despite 2 failed additions; 114 added, 113 removed |
+| v0.3.11 | Membership, stricter harness | 1,142,761 | 152 | **Failed:** 3 promotions timed out; 115 added, 115 removed |
+| Local patch | Membership, stricter harness | 889,444 | 180 | 183 added, 181 removed, no failures |
+| Local patch | Linearizable reads | 839,658 | 556 | 130 kills, 164 partitions, 50/77 transfers |
+| Local patch | Lease reads | 782,905 | 715 | 147 kills, 149 partitions, 64/88 transfers |
+
+Three learners stopped at the same log index, 10,758. A [smaller reproduction](replication.md#learner-replay-in-raft-v0311) stalled at index 3 of 16. The proposed change to `node/membership.go` in Raft leaves the joining node's configuration empty until the first configuration that includes it. It still applies each entry to the state machine. The regression test failed on unmodified v0.3.11 and passed with the patch, as did Linux race checks of the patched `raft/node` and CasketDB replica packages.
+
+A separate rehearsal used isolated copies of the same four-voter offline backup made by `43dcfb7`. The stock learner stopped at index 7 of 28 and logged rejection of the leader as an unknown node. With the patch it reached 28 by replay and was promoted. Sixty-four clients then received every `INCR` result from 1 through 139,264 exactly once. After compaction another learner caught up by snapshot at 139,295, was promoted and took leadership. After removing two voters, `SAVE` and a full restart, all three remaining voters agreed on the counter, sorted set, hash, binary value, TTL, ACL and stored function. Rollback used the old binary and a separate copy of the pre-upgrade backup.
+
+These experiments used a local patch, not the [released dependency tested later](#verification-with-raft-v0312).
+
 ## Local verification — 2026-12-27
 
-These checks used the working tree based on `dc95a20` with the [pipelined write changes](benchmarks.md#pipelined-writes-on-the-release-candidate), not a published build.
+These checks used the working tree based on `dc95a20` with the [pipelined write changes](benchmarks.md#earlier-write-comparison-based-on-dc95a20), not a published build.
 
 - Go 1.27.5, amd64: all packages passed with coverage on Windows and Linux (Ubuntu 24.04 under WSL2). Linux coverage was 86.0% for Bitcask, 87.8% for replica and 88.0% for server. The Linux `go test -race` run also passed. The Linux source and module files were compared with the Windows working tree.
 - The differential test passed against disposable Redis 7.2.16 for seeds 1, 97 and 1234, 50,000 commands each, with the project's documented tolerances. Formatting, vet, build, module checks, golangci-lint and govulncheck passed.
@@ -41,7 +99,8 @@ At the time of that run the Linux, macOS, Redis, container and full nightly chec
 
 - [ ] [CI](../.github/workflows/ci.yml) passes on Linux, Windows and macOS. Check formatting, `go mod tidy -diff`, `go mod verify`, `go vet ./...`, `go build ./...`, golangci-lint and govulncheck. On Linux require at least 80% coverage in each of `internal/bitcask`, `internal/replica` and `internal/server` and a clean `go test -race ./...`.
 - [ ] Run the [differential test](../CONTRIBUTING.md#differential-tests) against **disposable Redis 7.2 only**. It runs `FLUSHALL`. A skipped test is not a pass.
-- [ ] Run [nightly](../.github/workflows/nightly.yml) on this revision: ten minutes each of faults with linearizable reads, faults with lease reads and membership changes, plus all five fuzz targets. Inspect any unknown histories or failing seeds. Keep regression tests for every fix.
+- [x] Resolve the [learner replay blocker](#learner-replay-blocker) in the pinned Raft dependency. [Verified with v0.3.12](#verification-with-raft-v0312): a fresh learner replays configurations older than the current leader without a snapshot or local dependency override.
+- [ ] Run [nightly](../.github/workflows/nightly.yml) on this revision: ten minutes each of faults with linearizable reads, faults with lease reads and membership changes, plus all five fuzz targets. Require no unconfirmed membership changes after retries. Inspect any unknown histories or failing seeds. Keep regression tests for every fix.
 - [ ] Verify that the `container` job in CI builds the [image](../README.md#quick-start), checks the non-root user and licenses, and starts a second container on the same volume. Check TLS, AUTH, ACL, a persisted function and a key with a TTL, plus the version in `INFO` and [metrics](monitoring.md).
 - [ ] Rehearse the upgrade and a restore on isolated copies of a representative database and cluster. Test a learner catching up by snapshot, a leadership transfer, and `SAVE` followed by a restart. Verify sample values, collection members, TTLs, users and functions, not just key counts.
 - [ ] Review the [threat model](threat-model.md#checklist), [limits](commands.md#limits) and [known limitations](limitations.md#known-limitations). In particular, `everysec` and `no` cannot guarantee cross-log atomicity through power loss. Do not use `-raft-unsafe-no-fsync` for durable replication.

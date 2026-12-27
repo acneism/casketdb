@@ -111,7 +111,9 @@ Design and development:
 
 ## Performance
 
-In the [release candidate write benchmarks](docs/benchmarks.md#pipelined-writes-on-the-release-candidate), the seven previously slowest pipelined writes improved by 1.25–2.30× over the pre-optimization build. At pipeline depth 16, `SADD` reached 0.60× and `ZPOPMIN` 0.55× the throughput of Redis 7.2.16 with AOF `everysec`. `MSET`, `LPUSH`, `LPOP`, `SPOP` and `ZADD` reached 0.43–0.48×. The random set and sorted-set pop workloads include empty replies.
+In the [December 27 write benchmarks](docs/benchmarks.md#pipelined-writes-on-the-release-candidate), all eight tested commands exceeded half the throughput of Redis 7.2.16 with AOF `everysec` in three local rounds. At pipeline depth 16 the median ratios ranged from 0.60× for `MSET` to 0.93× for `ZADD`. Compared with `43dcfb7`, `ZADD` throughput increased 1.96× and the reported p99 latency of `MSET` fell from 208 to 63 ms. The random set and sorted-set pop workloads include empty replies; [separate batch tests](docs/benchmarks.md#batches-without-empty-pops) measure successful pops only.
+
+In a [separate follow-up](docs/benchmarks.md#list-position-index), `LPUSH` fell to a median of 0.485× Redis. With the new list index it reached 0.836× and 0.746× in two completed rounds. These are local measurements, not a throughput guarantee.
 
 The following **earlier** measurements are for commit `bbe90eb`, not `1.0.0-rc.1`. Tests ran on a 4-core laptop (AMD Ryzen 5 3500U, WSL2). The Redis comparison used `redis-benchmark` and Redis 7.2 with AOF `everysec`.
 
