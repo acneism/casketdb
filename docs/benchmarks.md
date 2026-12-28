@@ -86,6 +86,27 @@ On the same build, none of the 23 cases grew the list after its initial allocati
 
 **Rejected experiment.** The external CDB-P02 audit on `9babb29` (Go 1.27.5, Linux amd64, Xeon Platinum 8573C, `-cpu=4`) tested a bounded `sync.Pool` for string-key changes. In ten interleaved pairs the original `mset` workload dropped from 48,848 to 32,789 B/batch, but time did not improve significantly (149,498 → 156,555 ns/batch, p=0.393). Pipelined GET rose from 864 to 880 B/command and `Tx` grew from 224 to 232 bytes. The audit did not establish the allocator mechanism. The RC does not include the pool.
 
+### Atomic two-key writes
+
+`BenchmarkCrossLogPairParallel` keeps its historical name and workload. It measures **mixed routes**, including key formatting and initial database growth. With four logs, one complete cycle of 100,000 pairs at [671f32d](https://github.com/acneism/casketdb/commit/671f32d9e5ea9f5cf3c78c553278ae44ad73607e) sent 75,354 pairs to two logs and 24,646 to one log (24,553 on different shards, 93 on the same shard). A partial cycle can have different proportions. Recount with `go test -run '^TestHistoricalPairRoutes$' -v ./internal/bitcask`. Do not use this row alone to estimate the cost of two-phase commit.
+
+[BenchmarkAtomicPairs](../internal/bitcask/atomic_pair_test.go) instead times one atomic `DB.Update` with two 100-byte `Put` values. Both routes use the same 4,096 prefilled 10-byte keys, two per prefix per shard. The 2,048 pairs always span two distinct shards. From shard `s`, the second key is on `(s+4) % 1024` for one log or `(s+1) % 1024` for two. The harness checks actual routes and prepares scopes before timing. Only the parallel cases use a shared atomic counter.
+
+```bash
+go test -run '^$' -bench '^BenchmarkAtomicPairs$' -benchmem -benchtime=150ms -cpu=4 ./internal/bitcask
+```
+
+Measured 2026-12-28 on the working tree based on `671f32d`, with no changes to the engine. Go 1.27.5, Linux amd64 under WSL2, Ryzen 5 3500U, virtual ext4, four logs, automatic merge off. Each cell shows medians for **same-log → cross-log**, not a change between builds. Parallel time is elapsed time divided by completed transactions across four workers, not individual request latency.
+
+| Sync | Workers | µs/transaction | Heap B/op | Allocs/op | Fsyncs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `no` | 1 | 8.10 → 15.46 | 1,197.5 → 1,708 | 10 → 19 | 0 → 0 |
+| `no` | 4 | 8.86 → 20.38 | 1,198 → 1,705.5 | 10 → 19 | 0 → 0 |
+| `always` | 1 | 3,169 → 8,454 | 1,191.5 → 1,336 | 10 → 19 | 1 → 4 |
+| `always` | 4 | 1,705 → 4,946 | 1,187.5 → 1,361.5 | 10 → 19 | 1 → 3.939 |
+
+For the table, build once with `go test -c -o pairs.test ./internal/bitcask`. Run `./pairs.test -test.run '^$' -test.bench '^BenchmarkAtomicPairs$/^(no|always)$/^(serial|parallel)$/^same-log$' -test.benchtime=150ms -test.benchmem -test.cpu=4` and its `cross-log` counterpart in separate processes. Alternate A/B and B/A for ten pairs. Keep the raw results and remove only the final route component in copies for [benchstat](#pipeline-benchmark-control). All four time differences had p < 0.001. Fsyncs are the change in the engine counter per completed transaction; concurrent writers can share a sync. Short `always` runs may not visit every pair. Neither mode measures TCP, Redis or power-loss recovery.
+
 ### List position index
 
 On 2026-12-28, two Linux amd64 working trees based on `43dcfb7` with Go 1.27.5 and Raft v0.3.12 differed in how they indexed list positions. These measurements preceded the EXEC and batch ACL changes. Alternate the order of the two builds for five pairs, running this once per build per pair:
