@@ -75,6 +75,11 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -race -timeout 20m ./...
+      - name: Check pipelined benchmark command counts
+        run: |
+          for n in 1 65 129; do
+            go test -race -run '^$' -bench '^BenchmarkServer(Parallel)?Pipelined' -benchtime="${n}x" -cpu=1,4 ./internal/server
+          done
 
   differential:
     runs-on: ubuntu-latest

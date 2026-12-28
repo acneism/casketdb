@@ -219,18 +219,20 @@ v0.9 cut allocations per command, test client included: SET 10 → 6, GET 12 →
 
 ## Comparing two builds in CI
 
-The [Benchmarks workflow](../.github/workflows/bench.yml) compares a branch with a base on one GitHub runner. It builds the benchmarks of both, runs them in interleaved rounds, ten by default, and puts the `benchstat` table in the run's summary; the raw results are an artifact.
+The [Benchmarks workflow](../.github/workflows/bench.yml) compares **two CasketDB builds**, not CasketDB and Redis. It benchmarks `bitcask`, `replica` and `server` on one runner for ten rounds by default, alternating which build runs first. Pass a commit, tag or branch as `base`. Identical commits are labeled **A/A**: use them to estimate noise, not speedup.
 
 ```bash
 gh workflow run bench.yml --ref my-branch -f base=main
 gh workflow run bench.yml --ref my-branch -f base=v0.11.1 -f bench=BenchmarkServer -f rounds=20
 ```
 
-A full run takes about an hour. Shared runners are noisy, so trust only the changes `benchstat` marks as significant, and confirm a surprising one on your own machine. There is no history across runs: different runners make the numbers incomparable.
+The summary and the `benchmarks` artifact identify both resolved commits, Go versions, the pinned `benchstat` version, filter and round count. The artifact contains `metadata.txt`, `base.txt`, `head.txt` and `benchstat.txt`. Each reported benchmark must have one sample per round on its side, and at least one benchmark must match by package and name across both builds. If these checks fail or `benchstat` fails or produces no output, the workflow stops before writing the summary.
+
+A full run takes about an hour. Short runs can check the workflow but cannot establish a speedup. Review sample counts, confidence intervals and significance in `benchstat`, and confirm surprising changes locally. Shared runners are noisy; do not compare numbers across runs.
 
 ## Methodology notes
 
-- Count replies, not batches sent. The Go pipelined server benchmarks send only the requested part of the final 64-command buffer, including each parallel worker's tail. A benchmark iteration there is one command; in `BenchmarkWriteBatch16` it is a batch of 16 commands.
+- Count replies, not batches sent. The Go pipelined server benchmarks send only the requested part of the final 64-command buffer, including each parallel worker's tail. After reading the replies, they check the server's processed-command count against `b.N` outside the timed loop, excluding GET warm-up. CI exercises 1, 65 and 129 commands at `-cpu=1,4` under the race detector. A benchmark iteration there is one command; in `BenchmarkWriteBatch16` it is a batch of 16 commands.
 - For a release comparison, record both commit IDs, Go and Redis versions, allocator, CPU and thread counts, payload, key space, initial cardinality, clients and pipeline depth. Match persistence policies; keep Redis without persistence separate. Measure hot and distributed keys separately, alternate builds and keep the raw runs. Report completed commands/s and p50, p95, p99 and p99.9 where available. Historical runs cannot supply unrecorded percentiles.
 - Fsync time on this machine is bimodal on Windows and varies by 10–30% between runs. Compare two builds with interleaved runs, never runs taken hours apart.
 - WSL2 fsyncs a virtual disk, about 2.5 ms per call, so fsync-bound numbers on Linux here are pessimistic compared to a server with NVMe.

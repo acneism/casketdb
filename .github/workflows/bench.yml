@@ -24,6 +24,7 @@ jobs:
       BASE: ${{ inputs.base }}
       BENCH: ${{ inputs.bench }}
       ROUNDS: ${{ inputs.rounds }}
+      BENCHSTAT_VERSION: v0.0.0-20261209194708-331cfee220ce
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,14 +34,22 @@ jobs:
           go-version-file: go.mod
       - name: Build both versions
         run: |
-          git worktree add "$RUNNER_TEMP/base" "$BASE"
+          if [[ -z "$BASE" || -z "$BENCH" || ! "$ROUNDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Set a base, a benchmark regexp and a positive number of rounds.' >&2
+            exit 1
+          fi
+          base=$(git rev-parse --verify --quiet --end-of-options "$BASE^{commit}" ||
+            git rev-parse --verify --end-of-options "refs/remotes/origin/$BASE^{commit}")
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
           for pkg in bitcask replica server; do
             go test -c -o "$RUNNER_TEMP/$pkg-head.test" "./internal/$pkg"
             (cd "$RUNNER_TEMP/base" && go test -c -o "$RUNNER_TEMP/$pkg-base.test" "./internal/$pkg")
           done
       - name: Run interleaved
         run: |
-          for r in $(seq "$ROUNDS"); do
+          : > base.txt
+          : > head.txt
+          for ((r=1; r<=ROUNDS; r++)); do
             order="base head"
             if [ $((r % 2)) = 0 ]; then order="head base"; fi
             for v in $order; do
@@ -50,13 +59,56 @@ jobs:
             done
           done
       - name: Compare
+        shell: bash
         run: |
-          go run golang.org/x/perf/cmd/benchstat@latest base.txt head.txt | tee benchstat.txt
-          { echo "Base \`$BASE\`, head \`$GITHUB_REF_NAME\`, $ROUNDS interleaved rounds."; echo '```'; cat benchstat.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Go exits successfully even when -test.bench matches nothing.
+          awk -v rounds="$ROUNDS" '
+            $1 == "pkg:" { pkg = $2 }
+            /^Benchmark/ && $2 ~ /^[1-9][0-9]*$/ && $4 == "ns/op" {
+              name = pkg "/" $1
+              samples[FILENAME ": " name]++
+              if (FILENAME == "base.txt") base[name] = 1
+              else if (name in base) shared = 1
+            }
+            END {
+              for (row in samples) {
+                if (samples[row] != rounds) {
+                  print row ": expected " rounds " samples, got " samples[row] > "/dev/stderr"
+                  exit 1
+                }
+              }
+              if (!shared) {
+                print "No common benchmark matched the filter" > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' base.txt head.txt
+          go run "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION" base.txt head.txt | tee benchstat.txt
+          grep -q '[^[:space:]]' benchstat.txt
+          base=$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)
+          head=$(git rev-parse HEAD)
+          base_go=$(go -C "$RUNNER_TEMP/base" version)
+          head_go=$(go version)
+          {
+            if [[ "$base" == "$head" ]]; then echo 'A/A: same commit, noise check only'; fi
+            echo "Base: $base ($base_go)"
+            echo "Head: $head ($head_go)"
+            echo "benchstat: golang.org/x/perf@$BENCHSTAT_VERSION"
+            printf 'Filter: %q, interleaved rounds: %s\n' "$BENCH" "$ROUNDS"
+          } > metadata.txt
+          {
+            echo '```text'
+            cat metadata.txt
+            echo
+            cat benchstat.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: benchmarks
+          if-no-files-found: error
           path: |
+            metadata.txt
             base.txt
             head.txt
             benchstat.txt

@@ -71,6 +71,15 @@ func (batch *benchBatch) send(conn net.Conn, r *bufio.Reader, n int) error {
 	return readLines(r, n)
 }
 
+func checkPipelineCount(b *testing.B, srv *Server) {
+	start := srv.processed.Load()
+	b.Cleanup(func() {
+		if completed := srv.processed.Load() - start; completed != int64(b.N) && !b.Failed() {
+			b.Errorf("processed %d commands, want %d", completed, b.N)
+		}
+	})
+}
+
 func benchPipeline(b *testing.B, warm, cmd func(i int) string) {
 	srv, db, addr := startServer(b, b.TempDir())
 	b.Cleanup(func() { stopServer(b, srv, db) })
@@ -82,6 +91,7 @@ func benchPipeline(b *testing.B, warm, cmd func(i int) string) {
 		}
 	}
 	payload := pipelinePayload(cmd)
+	checkPipelineCount(b, srv)
 	b.ResetTimer()
 	for done := 0; done < b.N; done += benchDepth {
 		if err := payload.send(conn, r, min(benchDepth, b.N-done)); err != nil {
@@ -110,6 +120,7 @@ func BenchmarkServerParallelPipelinedSet(b *testing.B) {
 	srv, db, addr := startServer(b, b.TempDir())
 	b.Cleanup(func() { stopServer(b, srv, db) })
 	var worker atomic.Int64
+	checkPipelineCount(b, srv)
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		conn, r, err := dialBench(addr)
