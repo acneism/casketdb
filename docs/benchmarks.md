@@ -126,6 +126,50 @@ The median paired speedup was **1.77×** (range 1.69–1.96×). The page index a
 
 Separate TCP runs used the [pipelined write workload](#reproducing-the-pipelined-writes) with Redis 7.2.16 AOF and `everysec` on both servers. Before pages, LPUSH was the only command below half of Redis by median ratio (0.485 across three rounds). With pages, the two complete rounds gave 324,715 vs 388,502 and 314,318 vs 421,591 LPUSH commands/s (0.836 and 0.746). All eight commands exceeded 0.5 in those two rounds. The third round was interrupted and is excluded. These TCP series were not paired with each other and do not establish a speedup on the final release revision.
 
+### LINSERT on large lists
+
+[BenchmarkLInsert](../internal/server/linsert_bench_test.go) times one `DB.Update` and the command handler on a table-encoded list. The old handler replaced the entire list after a match. The new handler finds the first matching pivot, reads the shorter side before writing and shifts only that side within the existing generation. The end cases need no shift. A tail match still requires a scan from the head.
+
+```bash
+go test -run '^$' -bench '^BenchmarkLInsert$' -benchtime=64x -benchmem -cpu=4 -count=1 ./internal/server
+```
+
+The initial elements are `p-000000`, `p-000001`, …; inserted values are `i-000000`, `i-000001`, …. Head and tail target the current unique edge, middle inserts before the original midpoint pivot, and missing never matches. Use the **same iteration count**: each successful sample grows the list by 64 elements. The timer includes reply checks but not seeding, command preparation or the final full-list comparison. `SyncNo`, automatic merge off, no TCP, RESP parsing or per-command fsync. `log-B/op` is the change in `DB.Stats().TotalBytes` divided by iterations, not physical device writes. Heap bytes are allocations, not live memory.
+
+Medians on 2026-12-28, Go 1.27.5, Linux amd64 under WSL2, Ryzen 5 3500U, virtual ext4, `-cpu=4`. Both builds used the same harness and differed only in `internal/server/lists.go`: [671f32d](https://github.com/acneism/casketdb/commit/671f32d9e5ea9f5cf3c78c553278ae44ad73607e) → shorter-side insertion. Times are means per run summarized across ten runs per build, not client latency percentiles.
+
+| Initial length | Pivot | µs/op | Log B/op | Heap B/op | Allocs/op |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Head | 469.25 → 6.80 | 14,462 → 87 | 182,644 → 954 | 642 → 19 |
+| 256 | Middle | 447.20 → 230.01 | 14,462 → 6,487 | 182,643 → 51,612 | 642 → 439 |
+| 256 | Tail | 481.57 → 84.20 | 14,462 → 87 | 182,642 → 3,246 | 642 → 305 |
+| 256 | Missing | 77.78 → 70.18 | 0 → 0 | 8,936 → 2,408 | 262 → 261 |
+| 4,096 | Head | 6,206.20 → 8.47 | 206,462 → 87 | 3,390,831 → 954 | 8,614 → 19 |
+| 4,096 | Middle | 6,109.55 → 3,234.99 | 206,462 → 102,487 | 3,390,831 → 1,144,227 | 8,614 → 6,215 |
+| 4,096 | Tail | 6,198.78 → 968.36 | 206,462 → 87 | 3,390,831 → 34,134 | 8,614 → 4,145 |
+| 4,096 | Missing | 1,156.95 → 912.48 | 0 → 0 | 131,600 → 33,296 | 4,102 → 4,101 |
+
+Build each test binary once with `go test -c -o server.test ./internal/server`. Run `./server.test -test.run '^$' -test.bench '^BenchmarkLInsert$' -test.benchtime=64x -test.benchmem -test.cpu=4 -test.count=1` in fresh processes, alternating A/B and B/A for ten pairs. Compare the two result files with [benchstat](#pipeline-benchmark-control). The 256-element miss had no significant timing change (p=0.143); the other timing differences had p < 0.001. The short 4,096-element head case had a wide interval (±29%), but the measured log bytes were consistent across runs. These are not Redis or replicated throughput comparisons.
+
+#### LINSERT over TCP with `appendfsync always`
+
+A separate WSL2 loopback check used the same builds with `GOMAXPROCS=4`, four Python client processes, one connection and one list per client, and no pipelining. Start a fresh server per case with `-appendfsync always -merge-interval 0`. Prefill `list:00` through `list:03` with the values above. Each client warms up with eight LLEN requests, waits at a barrier and sends 128 prebuilt LINSERT requests, waiting for each reply. Check every reply and, after all clients finish, the entire list. Successful cases grow each list by 128, **not** 64 as in the handler benchmark.
+
+Time from sending the request to reading the reply line. Pool the 512 samples per run, take nearest-rank percentiles and report the median of each percentile across six alternating A/B and B/A pairs. Values in milliseconds, **original → shorter side**. The last column counts pairs with lower candidate p99.
+
+| Initial length | Pivot | p50 | p95 | p99 | Lower p99 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Head | 4.61 → 3.53 | 6.89 → 4.36 | 8.68 → 5.47 | 6/6 |
+| 256 | Middle | 4.54 → 4.12 | 6.47 → 5.28 | 8.08 → 6.68 | 5/6 |
+| 256 | Tail | 4.51 → 3.56 | 6.69 → 4.46 | 8.88 → 5.90 | 5/6 |
+| 256 | Missing | 0.41 → 0.38 | 0.69 → 0.59 | 1.08 → 0.70 | 6/6 |
+| 4,096 | Head | 15.72 → 3.51 | 22.46 → 4.66 | 26.31 → 6.05 | 6/6 |
+| 4,096 | Middle | 15.37 → 9.31 | 22.21 → 14.47 | 24.97 → 16.89 | 6/6 |
+| 4,096 | Tail | 15.95 → 4.69 | 23.39 → 6.78 | 28.01 → 8.78 | 6/6 |
+| 4,096 | Missing | 2.39 → 2.26 | 3.69 → 3.47 | 4.52 → 4.05 | 5/6 |
+
+This short closed-loop check includes client scheduling. It does not measure contention on a shared key, sustained externally paced arrivals or a physical SSD in isolation. A missing pivot produces no write even under `always`.
+
 ### Earlier write comparison based on dc95a20
 
 Measured separately on 2026-12-27 under WSL2, Linux amd64, Go 1.27.5. **Before** is the `dc95a20` working tree with the nightly build changes but without the write optimizations. **After** includes the first round of write optimizations, before the paged index. Both ran with their defaults (four logs, `appendfsync everysec`). Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.

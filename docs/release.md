@@ -12,6 +12,15 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## List insertion checks — 2026-12-28
+
+Local working tree based on `671f32d`, not a release commit. See [LINSERT measurements](benchmarks.md#linsert-on-large-lists) and the separate [atomic pair controls](benchmarks.md#atomic-two-key-writes). Go 1.27.5 on Windows amd64 and Linux amd64 (WSL2): vet, build and the full test suite passed. Coverage on both was 87.8% for Bitcask, 88.9% for replica and 88.5% for server. Linux `-race` and Windows golangci-lint v2.14.0 passed.
+
+- The [transaction model](../internal/server/list_transactions_test.go) checked 32,000 queued commands across eight seeds, including merges and reopens. [Targeted tests](../internal/server/linsert_test.go) check the exact proposed positions, unchanged generation, negative positions, empty values, missing members, a CRC failure during the shift and rollback of a torn `EXEC` batch.
+- On disposable Redis 7.2.16, the differential test passed 50,000 operations per seed (1, 97, 1234). Another 128 `LINSERT` operations on a large list matched Redis in both reply and full list contents. Standalone processes killed with `SIGKILL` after an acknowledged `EXEC` recovered both lists and the TTL under `always`, `everysec` and `no`. This does not test a power cut.
+- On a three-voter cluster, a transaction combined LPUSH, LINSERT on both sides, a missing pivot and LMOVE to another key. Both followers matched the leader before and after merge and restart. For this single 256-element fixture, the `EXEC` entry payload in copies of all three stopped Raft logs was 5,830 bytes before and 1,654 after (`len(Entry.Data)`, not WAL segment size or device writes).
+- A separate test build changed only the Raft compaction thresholds to 16 entries and 4 trailing entries. A stopped follower caught up by snapshot at index 104. The restored contents and TTL survived merge and a full restart. This exercised installation, not the time to compact at production thresholds.
+
 ## Packaging and benchmark checks — 2026-12-28
 
 On `07789b2`, [CI](https://github.com/acneism/casketdb/actions/runs/52182419162) passed all eight jobs after GitHub assigned a macOS runner. [Nightly](https://github.com/acneism/casketdb/actions/runs/52182419141) passed the vulnerability scan, three fault scenarios, five fuzz targets and packaging. Making the staged license copies writable by their owner fixed the cleanup failure on `34f129e` without changing permissions in the Go module cache. All six archives passed checksum, build metadata and license checks. Publication was skipped on the release branch.

@@ -80,7 +80,10 @@ func (l *listView) at(i int64) ([]byte, error) {
 	if !l.table {
 		return l.items[i], nil
 	}
-	v, _, err := l.tx.GetMember(l.key, bitcask.ListMember(l.head+i))
+	v, found, err := l.tx.GetMember(l.key, bitcask.ListMember(l.head+i))
+	if err == nil && !found {
+		return nil, bitcask.ErrCorrupt
+	}
 	return v, err
 }
 
@@ -506,20 +509,57 @@ func cmdLInsert(tx *bitcask.Tx, args [][]byte) (reply, error) {
 	if l.len() == 0 {
 		return intReply(0), nil
 	}
-	items, err := l.all()
+	for i := range l.len() {
+		v, err := l.at(i)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(v, args[3]) {
+			continue
+		}
+		if where == "AFTER" {
+			i++
+		}
+		if err := l.insert(i, args[4]); err != nil {
+			return nil, err
+		}
+		l.store()
+		return intReply(l.len()), nil
+	}
+	return intReply(-1), nil
+}
+
+func (l *listView) insert(i int64, value []byte) error {
+	if !l.table {
+		l.replace(slices.Insert(l.items, int(i), value))
+		return nil
+	}
+	n := l.len()
+	if i == 0 || i == n {
+		l.push(i == 0, value)
+		return nil
+	}
+	left := i <= n-i
+	from, to := i, n-1
+	if left {
+		from, to = 0, i-1
+	}
+	moved, err := l.slice(from, to)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	i := slices.IndexFunc(items, func(v []byte) bool { return bytes.Equal(v, args[3]) })
-	if i < 0 {
-		return intReply(-1), nil
+	l.tx.ReserveMembers(len(moved) + 1)
+	if left {
+		l.head--
+	} else {
+		l.tail++
+		from++
 	}
-	if where == "AFTER" {
-		i++
+	for j, v := range moved {
+		l.set(from+int64(j), v)
 	}
-	l.replace(slices.Insert(append([][]byte(nil), items...), i, args[4]))
-	l.store()
-	return intReply(l.len()), nil
+	l.set(i, value)
+	return nil
 }
 
 func cmdLPos(tx *bitcask.Tx, args [][]byte) (reply, error) {

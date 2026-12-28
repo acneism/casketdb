@@ -53,7 +53,11 @@ A set uses the same two encodings as a hash, with the same thresholds: up to 128
 
 ### Lists
 
-Up to 128 elements of up to 64 bytes a list is one value (`listpack`); beyond that each element is a record of its own, numbered by its position (`quicklist`). Pushing, popping, LINDEX, LSET and LRANGE then touch only the elements they name. LINSERT, LREM, and LTRIM that keeps the smaller part of a list, rewrite the elements that stay. A list never goes back to `listpack`. Redis 7.2 changes the encoding of a list by its size in bytes (`list-max-listpack-size`, 8 KB) rather than by the number of elements, and goes back to `listpack` when a list shrinks, so `OBJECT ENCODING` of a list can differ.
+Up to 128 elements of up to 64 bytes a list is one value (`listpack`); beyond that each element is a record of its own, numbered by its position (`quicklist`). Pushing, popping, LINDEX, LSET and LRANGE then touch only the elements they name. LREM that removes elements and LTRIM that keeps the smaller part rewrite the elements that stay.
+
+LINSERT searches from the head for the **first** matching pivot. On a `quicklist`, inserting at position `i` in a list of length `n` shifts the shorter side and writes `1 + min(i, n - i)` elements plus the metadata. Inserting before the first or after the last element writes just one element, but finding a unique tail pivot still takes a full scan. A missing pivot returns `-1` without writing; a missing key returns `0`. See the [LINSERT measurements](benchmarks.md#linsert-on-large-lists).
+
+A list never goes back to `listpack`. Redis 7.2 changes the encoding of a list by its size in bytes (`list-max-listpack-size`, 8 KB) rather than by the number of elements, and goes back to `listpack` when a list shrinks, so `OBJECT ENCODING` of a list can differ.
 
 ### Sorted sets
 

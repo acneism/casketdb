@@ -111,7 +111,7 @@ go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./
 
 For MSET, [choose the same working set](docs/benchmarks.md#mset-working-sets) on both builds. The `mset-fixed-*` cases preload a million keys. Use [BenchmarkStage](docs/benchmarks.md#staging-string-keys) to isolate transaction staging from the log and network.
 
-Use [BenchmarkAtomicPairs](docs/benchmarks.md#atomic-two-key-writes) for controlled same-log and cross-log writes. `BenchmarkCrossLogPairParallel` is a mixed workload.
+Use [BenchmarkAtomicPairs](docs/benchmarks.md#atomic-two-key-writes) for controlled same-log and cross-log writes. `BenchmarkCrossLogPairParallel` is a mixed workload. For [BenchmarkLInsert](docs/benchmarks.md#linsert-on-large-lists), use `-benchtime=64x` on both builds: successful operations grow the list.
 
 Fsync time varies a lot between runs. When you compare two builds, alternate their runs instead of running one after the other; see [benchmarks](docs/benchmarks.md#methodology-notes).
 
