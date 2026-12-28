@@ -24,6 +24,7 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Changed
 
+- Speed up [single-key PFCOUNT](docs/benchmarks.md#single-key-pfcount) by building the histogram directly from sparse runs or packed registers. The command remains read-only. The estimator, stored values and multi-key unions are unchanged.
 - Pipelined list, set and sorted-set writes on one key share collection metadata and return a separate reply for each command. Valid `MSET` batches reuse extracted keys. The RESP reader reuses checked argument boundaries for small buffered requests.
 - Large lists index [16 positions per page](docs/adr/0016-list-position-index.md) instead of retaining a separate string key per element. Existing data and snapshots need no conversion.
 - Large sorted sets and streams use a [paged in-memory index](docs/adr/0015-paged-order-index.md) for ranks and ranges. `OBJECT ENCODING`, stored records and checksums are unchanged. Sparse unordered member maps shrink after large deletions.

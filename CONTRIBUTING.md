@@ -90,7 +90,7 @@ wsl ./fault.test -test.run TestFaults -test.timeout 30m -fault.duration=5m -faul
 - `go test -race` on Linux;
 - the [differential test](#differential-tests) against a `redis:7.2` service container;
 - a Docker build and a TLS smoke test with `redis-cli`. The `container` job checks the non-root user, licenses and version, then starts a second container on the same disposable volume and checks that the TTL, ACLs and function survived;
-- the fuzz tests: one minute of `FuzzReadCommand` (the RESP reader) and 30 seconds each of `FuzzACLRules` (ACL rules stored in `SYSTEM` and loaded back), `FuzzScanner` (records of a data file), `FuzzEntry` (Raft entries) and `FuzzSnapshotInfo` (the file list of a snapshot).
+- the fuzz tests: one minute of `FuzzReadCommand` (the RESP reader) and 30 seconds each of `FuzzACLRules` (ACL rules stored in `SYSTEM` and loaded back), `FuzzHLLSparseHistogram` (sparse HyperLogLog counts against decoded registers), `FuzzScanner` (records of a data file), `FuzzEntry` (Raft entries) and `FuzzSnapshotInfo` (the file list of a snapshot).
 
 The [nightly workflow](.github/workflows/nightly.yml), which can also be started by hand, runs govulncheck, so a new advisory shows up without a push, `TestFaults` with linearizable reads, `TestFaults` with lease reads and `TestMembershipChanges`, ten minutes each, and every fuzz test for ten minutes. A failed run keeps the node logs, the Porcupine visualization or the failing fuzz input as build artifacts. To fuzz locally, run for example `go test -run '^$' -fuzz '^FuzzEntry$' -fuzztime 5m ./internal/replica`; a failing input lands in the package's `testdata/fuzz` directory and becomes a regression test once committed.
 

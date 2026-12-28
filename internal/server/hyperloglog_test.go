@@ -50,6 +50,80 @@ func TestHLLEncodings(t *testing.T) {
 	}
 }
 
+func checkHLLHistogram(t *testing.T, h []byte) {
+	t.Helper()
+	var regs [hllRegisters]uint8
+	var want hllHistogram
+	got := hllHistogram{1, 2, 3}
+	valid := mergeHLL(&regs, h)
+	if ok := got.decode(h); ok != valid {
+		t.Fatalf("histogram accepted = %t, merge accepted = %t", ok, valid)
+	}
+	if !valid {
+		return
+	}
+	for _, v := range regs {
+		want[v]++
+	}
+	if got != want {
+		t.Fatalf("histogram = %v, want %v", got, want)
+	}
+}
+
+func TestHLLEncodedHistogram(t *testing.T) {
+	for seed := uint64(1); seed <= 64; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed+1))
+		dense, _ := sparseToDense(newHLL())
+		for i := range hllRegisters {
+			denseSet(dense[hllHeader:], i, uint8(rng.IntN(hllMaxValue+1)))
+		}
+		checkHLLHistogram(t, dense)
+		sparse := newHLL()
+		for range 300 {
+			sparse, _ = hllAdd(sparse, fmt.Appendf(nil, "%d-%d", seed, rng.Uint64()))
+		}
+		if sparse[4] != hllSparse {
+			t.Fatalf("seed %d unexpectedly promoted to dense", seed)
+		}
+		checkHLLHistogram(t, sparse)
+	}
+}
+
+func FuzzHLLSparseHistogram(f *testing.F) {
+	f.Add(newHLL()[hllHeader:])
+	f.Add([]byte{0x40})
+	f.Add([]byte{0x7f, 0xff, 0x80})
+	for _, zeros := range []int{1, 64, 65, hllRegisters - sparseValRun} {
+		body := appendSparseZeros(nil, zeros)
+		body = append(body, sparseVal(sparseValMax, sparseValRun))
+		if rest := hllRegisters - zeros - sparseValRun; rest > 0 {
+			body = appendSparseZeros(body, rest)
+		}
+		f.Add(body)
+	}
+	f.Fuzz(func(t *testing.T, body []byte) {
+		h := newHLL()[:hllHeader]
+		h = append(h, body...)
+		checkHLLHistogram(t, h)
+	})
+}
+
+func TestPFCountRejectsMalformedSparse(t *testing.T) {
+	srv, db, addr := startServer(t, t.TempDir())
+	defer stopServer(t, srv, db)
+	c := dial(t, addr)
+	for _, flag := range []byte{0, 0x80} {
+		header := newHLL()[:hllHeader]
+		header[15] = flag
+		for _, body := range []string{"", "\x40", "\x7f\xfe", "\x7f\xff\x00"} {
+			value := string(header) + body
+			c.expect(status("OK"), "SET", "h", value)
+			c.expect(errReply(errBadHLL), "PFCOUNT", "h")
+			c.expect(value, "GET", "h")
+		}
+	}
+}
+
 func TestHyperLogLogRejectsExtraRegisters(t *testing.T) {
 	srv, db, addr := startServer(t, t.TempDir())
 	defer stopServer(t, srv, db)

@@ -303,11 +303,36 @@ func hllTau(x float64) float64 {
 	}
 }
 
+type hllHistogram [hllMaxValue + 1]int
+
+func (histogram *hllHistogram) decode(h []byte) bool {
+	*histogram = hllHistogram{}
+	if h[4] == hllSparse {
+		histogram[0] = hllRegisters
+		return walkSparse(h, func(_ int, v uint8) {
+			histogram[0]--
+			histogram[v]++
+		})
+	}
+	for regs := h[hllHeader:]; len(regs) >= 3; regs = regs[3:] {
+		a, b, c := regs[0], regs[1], regs[2]
+		histogram[a&hllMaxValue]++
+		histogram[(a>>6|b<<2)&hllMaxValue]++
+		histogram[(b>>4|c<<4)&hllMaxValue]++
+		histogram[c>>2]++
+	}
+	return true
+}
+
 func hllCount(regs *[hllRegisters]uint8) int64 {
-	var histogram [64]int
+	var histogram hllHistogram
 	for _, r := range regs {
 		histogram[r]++
 	}
+	return histogram.estimate()
+}
+
+func (histogram *hllHistogram) estimate() int64 {
 	const m = hllRegisters
 	z := m * hllTau(float64(m-histogram[hllQ+1])/m)
 	for j := hllQ; j >= 1; j-- {
@@ -366,20 +391,38 @@ func storeHLL(tx *bitcask.Tx, key, h []byte) {
 }
 
 func cmdPFCount(tx *bitcask.Tx, args [][]byte) (reply, error) {
+	if len(args) != 2 {
+		return pfCountUnion(tx, args[1:])
+	}
+	h, found, bad, err := readHLL(tx, args[1])
+	if bad != nil || err != nil {
+		return bad, err
+	}
+	if !found {
+		return intReply(0), nil
+	}
+	if h[15]&0x80 == 0 {
+		if h[4] == hllSparse && !walkSparse(h, nil) {
+			return errorReply(errBadHLL), nil
+		}
+		return intReply(int64(binary.LittleEndian.Uint64(h[8:hllHeader]))), nil
+	}
+	var hist hllHistogram
+	if !hist.decode(h) {
+		return errorReply(errBadHLL), nil
+	}
+	return intReply(hist.estimate()), nil
+}
+
+func pfCountUnion(tx *bitcask.Tx, keys [][]byte) (reply, error) {
 	var regs [hllRegisters]uint8
-	for _, key := range args[1:] {
+	for _, key := range keys {
 		h, found, bad, err := readHLL(tx, key)
 		if bad != nil || err != nil {
 			return bad, err
 		}
 		if !found {
 			continue
-		}
-		if len(args) == 2 && h[15]&0x80 == 0 {
-			if h[4] == hllSparse && !walkSparse(h, nil) {
-				return errorReply(errBadHLL), nil
-			}
-			return intReply(int64(binary.LittleEndian.Uint64(h[8:hllHeader]))), nil
 		}
 		if !mergeHLL(&regs, h) {
 			return errorReply(errBadHLL), nil

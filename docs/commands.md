@@ -76,7 +76,7 @@ A HyperLogLog is a string in the format of Redis: the `HYLL` header, the sparse 
 
 Differences from Redis:
 
-- PFCOUNT does not store the cardinality it computes in the value, so it stays a read command and also runs on followers. A value written by PFADD or PFMERGE always has an invalid cached cardinality, and PFCOUNT computes it each time.
+- PFCOUNT never writes its estimate back, so it can run on followers. For one key it honors a valid cached count imported from Redis. When the cache is invalid, as after a write by PFADD or PFMERGE, it [counts directly from the encoding](benchmarks.md#single-key-pfcount) on every call. For several keys it ignores cached counts and takes the maximum at each register before estimating the union.
 - PFADD, PFCOUNT and PFMERGE reject malformed sparse encodings, including truncated runs and runs that do not cover exactly 16,384 registers, without updating the key.
 - `hll-sparse-max-bytes` is fixed at 3,000, the default of Redis. PFDEBUG and PFSELFTEST are missing.
 

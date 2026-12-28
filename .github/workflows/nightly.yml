@@ -64,6 +64,8 @@ jobs:
             pkg: ./internal/resp
           - target: FuzzACLRules
             pkg: ./internal/server
+          - target: FuzzHLLSparseHistogram
+            pkg: ./internal/server
           - target: FuzzScanner
             pkg: ./internal/bitcask
           - target: FuzzEntry

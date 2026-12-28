@@ -128,6 +128,42 @@ The [method and command order](#reproducing-the-pipelined-writes) were the same.
 
 For a separate check without empty pops, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server`. This measures a whole 16-command batch, including the log write and RESP2 encoding, without TCP, request parsing or fsync. The set and sorted-set inputs have unique members; every pop must return data. On Windows amd64 the median `ZPOPMIN` batch took 44.5 µs instead of 168.3 µs, with 145 allocations instead of 511. `SPOP` took 61.7 µs instead of 141.8 µs, with 81 allocations instead of 273. These are medians of three runs of each build with the same benchmark harness.
 
+## Single-key PFCOUNT
+
+For a single HyperLogLog with an invalid cached count, the candidate builds the estimator's histogram directly. It counts nonzero registers while validating sparse runs and reads four dense registers per three bytes. Only unions need the 16,384-byte array of register maxima. No result is written back. Redis can cache a count on read, so these numbers compare **two CasketDB builds**, not CasketDB with Redis.
+
+Measured 2026-12-28 against [4fb856a](https://github.com/acneism/casketdb/commit/4fb856a7e6c56f2c030aae961cbda6691cfdbc6b) on Linux amd64 under WSL2, Ryzen 5 3500U, Go 1.27.5, `-cpu=4`. Each case reads one unchanged key built from `item-0` through `item-(n-1)` before timing. Zero means an existing empty sketch. Each operation checks the exact answer against the register-by-register union path. The direct benchmark includes `DB.View` and the handler. TCP includes a single loopback client, one RESP request and one reply at a time.
+
+| Inputs | Direct µs/op, base → candidate | TCP µs/op, base → candidate | TCP time change |
+| ---: | ---: | ---: | ---: |
+| 0 | 36.59 → 0.615 | — | — |
+| 32 | 37.22 → 1.105 | 65.22 → 30.14 | −53.8% |
+| 512 | 41.09 → 6.173 | 73.44 → 36.02 | −51.0% |
+| 3,000 | 99.72 → 45.09 | — | — |
+| 100,000 | 56.74 → 24.98 | 99.84 → 63.26 | −36.6% |
+
+These are `benchstat` medians of ten process-level means per build, not request percentiles. All eight timing comparisons had p < 0.001. Counts of heap allocations stayed the same. For 100,000 inputs the direct path still allocated 13,800 B/op, mostly for copying the value. Removing the register array saves stack work, not a 16 KiB heap allocation.
+
+To repeat, copy only [pfcount_test.go](../internal/server/pfcount_test.go) into `internal/server` of the baseline. Build each revision with `go test -c -o server.test ./internal/server` and run this in each directory, alternating base/candidate then candidate/base for ten pairs. Save each side's output separately and compare with the [pinned benchstat](#pipeline-benchmark-control).
+
+```bash
+./server.test -test.run '^$' -test.bench '^BenchmarkPFCount(TCP)?$' -test.benchtime=150ms -test.cpu=4 -test.benchmem -test.count=1
+```
+
+The same runs included local controls. With a pipeline of 16, single-key PFCOUNT took 42.16 → 4.30 µs/command for 32 inputs and 71.66 → 29.70 for 100,000. There was no significant timing change for two-key unions, duplicate PFADD or pipelined GET and SET. The controls are not part of the command above.
+
+### Four-client latency check
+
+A separate loopback check used four client processes and 4,000 sequential requests each after 32 warm-up reads. The read-only cases shared a key. In the mixed case each client started with its own 512-input sketch and sent one PFADD with a new element followed by nine PFCOUNTs per cycle. Both builds used `appendfsync no`, merge disabled. Reply sequences matched. The table reports the median of each run's nearest-rank **PFCOUNT** percentiles across six alternating pairs, in microseconds.
+
+| Workload | p50, base → candidate | p95, base → candidate | p99, base → candidate |
+| --- | ---: | ---: | ---: |
+| 512 inputs | 319 → 277 | 485 → 435 | 678 → 599 |
+| 100,000 inputs | 335 → 297 | 557 → 503 | 810 → 746 |
+| Mixed, 90% reads | 318 → 273 | 485 → 449 | 660 → 636 |
+
+The candidate had a lower p99 in six of six dense pairs but only three of six pairs in each other case. The latter two medians do not establish a repeatable tail-latency improvement. These closed-loop measurements include client scheduling and do not model an externally paced production load.
+
 ## Comparison with Redis and etcd
 
 Measured on 2026-10-06 under WSL2. The builds were:
