@@ -228,6 +228,21 @@ This opt-in benchmark preloads one million keys once, then samples 64, 10,000 or
 
 For `keys=1000000/pipeline=16`, ten alternating pairs of 100,000 reads each took 5.477 → 4.383 µs/command (−20.0%). In the same series the original `BenchmarkServerPipelinedGet` took 3.157 → 2.036 µs (−35.5%). Both had p < 0.001 with the [pinned benchstat](#pipeline-benchmark-control). The corresponding pipelined SET control took 2.931 → 2.972 µs, no significant difference (p=0.739).
 
+### Hosted pipeline control
+
+[Benchmarks run 52376243449](https://github.com/acneism/casketdb/actions/runs/52376243449) compared [671f32d](https://github.com/acneism/casketdb/commit/671f32d9e5ea9f5cf3c78c553278ae44ad73607e) → [2c4b843](https://github.com/acneism/casketdb/commit/2c4b8436d208dda837b5ffaf6d5334481df9cc4e) on 2026-12-28 UTC. Both builds used Go 1.27.5 on one Linux amd64 runner (AMD EPYC 7763, `GOMAXPROCS=4`). The filter `^BenchmarkServer(Parallel)?Pipelined(Set|Get|Incr)$` selected four existing benchmarks. Ten interleaved rounds yielded 40 samples per build.
+
+The [TCP harness](../internal/server/bench_test.go) uses pipelines of 64 and `SyncNo`. GET reads 64 warm keys with 100-byte values. The table shows medians per command including the in-process client, with `benchstat` p-values for time. A single allocation figure means both builds reported the same value.
+
+| Pipeline | Base ns/op | Head ns/op | p-value | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET | 1,429 | 1,011.5 | <0.001 | 864 → 312 | 10 → 5 |
+| SET | 1,504 | 1,507 | 0.516 | 713 | 5 |
+| Parallel SET | 821.3 | 824.55 | 0.315 | 719 | 5 |
+| INCR | 802.5 | 801.25 | 0.631 | 127 | 5 |
+
+GET took less time in all ten pairs (−29.22% by median). No other timing difference was significant. This compares CasketDB revisions, not Redis, and does not measure p95 or p99. The downloaded artifact matched GitHub's SHA-256 digest (`ec9dc11ef61668e53a73bea69c8cf87c0daa56991639ffd6f7b158464662bf1d`). The [pinned benchstat replay](#pipeline-benchmark-control) with run ID `52376243449` reproduced `benchstat.txt` byte for byte.
+
 ### SET routing and lock contention
 
 A separate baseline sweep varied 1, 4, 16 and 50 connections and depths 1, 4, 16 and 64. Each trace updated 512 existing keys drawn from one shard, 256 shards of one log, or 256 shards across four logs. The generator checked each key against Bitcask's shard and log routing. These are independent pipelined SETs, **not** [atomic cross-log transactions](#atomic-two-key-writes). With 50 connections at depth 16, `INFO` reported 0.0305, 0.0484 and 0.1796 logical writes per command respectively (`everysec`, 128,000 commands). Separate `always` runs reported 41, 41 and 185 fsyncs per 16,000 commands. Each cell ran once. These counters are not syscall counts or physical disk guarantees.

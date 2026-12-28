@@ -12,6 +12,14 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Hosted checks on 2c4b843 — 2026-12-28 UTC
+
+[CI run 52376359764](https://github.com/acneism/casketdb/actions/runs/52376359764) passed all eight jobs on [2c4b843](https://github.com/acneism/casketdb/commit/2c4b8436d208dda837b5ffaf6d5334481df9cc4e), including native Linux, Windows and macOS tests, Linux `-race`, the Redis differential test and the TLS container restart. Linux coverage was 87.8% for Bitcask, 88.9% for replica and 88.5% for server.
+
+[Nightly run 52376243415](https://github.com/acneism/casketdb/actions/runs/52376243415) passed the vulnerability scan, six ten-minute fuzz targets, three ten-minute fault scenarios and packaging. Porcupine accepted all 15 epochs across linearizable reads, lease reads and membership changes. The harness recorded 9,590,875 completed operations and left 1,410 operations with unknown outcomes open. The membership test confirmed 205 additions and 204 removals with no failures. All six archives passed checksum, build metadata and license checks. Publication was skipped.
+
+The [hosted pipeline control](benchmarks.md#hosted-pipeline-control) against `671f32d` found a 29.22% reduction in median time per pipelined GET and no significant timing change for SET, parallel SET or INCR. These checks apply to `2c4b843`, not to later commits or a stable release.
+
 ## Standalone GET checks — 2026-12-28
 
 Local working tree based on `671f32d`, including the list insertion changes below. The Linux binary built from the edited sources matched the [direct GET candidate](benchmarks.md#standalone-get) byte for byte. This is not a published build or a comparison against Redis throughput.
