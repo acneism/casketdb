@@ -113,6 +113,8 @@ For MSET, [choose the same working set](docs/benchmarks.md#mset-working-sets) on
 
 Use [BenchmarkAtomicPairs](docs/benchmarks.md#atomic-two-key-writes) for controlled same-log and cross-log writes. `BenchmarkCrossLogPairParallel` is a mixed workload. For [BenchmarkLInsert](docs/benchmarks.md#linsert-on-large-lists), use `-benchtime=64x` on both builds: successful operations grow the list.
 
+For [standalone GET](docs/benchmarks.md#standalone-get), set `CASKETDB_BENCH_GET=1` to enable `BenchmarkServerGetWorkingSet`. It loads a million keys once and varies the number of keys read and the pipeline depth. The usual `BenchmarkServerPipelinedGet` only reads 64 hot keys.
+
 Fsync time varies a lot between runs. When you compare two builds, alternate their runs instead of running one after the other; see [benchmarks](docs/benchmarks.md#methodology-notes).
 
 ## Code style

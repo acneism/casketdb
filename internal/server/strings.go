@@ -42,7 +42,10 @@ const (
 )
 
 func cmdGet(tx *bitcask.Tx, args [][]byte) (reply, error) {
-	value, found, err := tx.Get(string(args[1]))
+	return getReply(tx.Get(string(args[1])))
+}
+
+func getReply(value []byte, found bool, err error) (reply, error) {
 	if err != nil {
 		return readError(err)
 	}

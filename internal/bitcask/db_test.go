@@ -311,6 +311,51 @@ func at(clk *clock.Manual, d time.Duration) int64 {
 	return clk.Now().Add(d).UnixMilli()
 }
 
+func TestGetString(t *testing.T) {
+	o, clk := manualOptions()
+	o.Logs = 4
+	db := openCleanup(t, t.TempDir(), o)
+	check := func(key, want string, found bool, wantErr error) []byte {
+		t.Helper()
+		v, ok, err := db.GetString(key)
+		if string(v) != want || ok != found || !errors.Is(err, wantErr) {
+			t.Fatalf("GetString(%q) = %q, %t, %v; want %q, %t, %v", key, v, ok, err, want, found, wantErr)
+		}
+		return v
+	}
+	check("missing", "", false, nil)
+	put(t, db, "empty", "", 0)
+	check("empty", "", true, nil)
+	deadline := at(clk, time.Millisecond)
+	if err := db.Update(Keys("typed"), func(tx *Tx) error {
+		tx.PutKind("typed", 1, []byte("v"), deadline)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("typed", "", false, ErrWrongKind)
+
+	const key, value = "k\x00", "\x00v\xff"
+	waits, err := db.update(Keys(key), func(tx *Tx) error {
+		tx.Put(key, []byte(value), deadline)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(key, value, true, nil)[0] = 'x'
+	if err := db.await(waits); err != nil {
+		t.Fatal(err)
+	}
+	check(key, value, true, nil)[0] = 'y'
+	check(key, value, true, nil)
+	clk.Advance(time.Millisecond)
+	check(key, "", false, nil)
+	check("typed", "", false, nil)
+	mustClose(t, db)
+	check("empty", "", false, ErrClosed)
+}
+
 func TestExpiredValueDoesNotResurrect(t *testing.T) {
 	dir := t.TempDir()
 	o, clk := manualOptions()
@@ -813,6 +858,9 @@ func TestReadDetectsCorruption(t *testing.T) {
 	if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("read of corrupted record: err = %v, want ErrCorrupt", err)
 	}
+	if _, ok, err := db.GetString("k"); ok || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("GetString of corrupted record: ok = %t, err = %v, want ErrCorrupt", ok, err)
+	}
 }
 
 func TestScanVisitsEveryKeyOnce(t *testing.T) {
@@ -1014,7 +1062,12 @@ func TestReadsDuringWritesAreConsistent(t *testing.T) {
 					t.Errorf("value went backwards: %q after %q", k, last)
 					return
 				}
-				last = string(k)
+				v, _, err := db.GetString("k")
+				if err != nil || string(v) < string(k) {
+					t.Errorf("GetString after %q: %q, %v", k, v, err)
+					return
+				}
+				last = string(v)
 			}
 		}()
 	}
@@ -1889,6 +1942,9 @@ func TestProposedWritesVisibility(t *testing.T) {
 	}
 	if got, _ := get(t, db, "k"); got != "x" {
 		t.Fatalf("after first apply reader sees %q, want x", got)
+	}
+	if v, ok, err := db.GetString("k"); err != nil || !ok || string(v) != "x" {
+		t.Fatalf("GetString with a pending proposal = %q, %t, %v; want applied value x", v, ok, err)
 	}
 	if got := seen(7); got != "xx" {
 		t.Fatalf("after first apply same term sees %q, want xx", got)

@@ -193,6 +193,51 @@ The [method and command order](#reproducing-the-pipelined-writes) were the same.
 
 For a separate check without empty pops, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./internal/server`. This measures a whole 16-command batch, including the log write and RESP2 encoding, without TCP, request parsing or fsync. The set and sorted-set inputs have unique members; every pop must return data. On Windows amd64 the median `ZPOPMIN` batch took 44.5 µs instead of 168.3 µs, with 145 allocations instead of 511. `SPOP` took 61.7 µs instead of 141.8 µs, with 81 allocations instead of 273. These are medians of three runs of each build with the same benchmark harness.
 
+## Standalone GET
+
+A standalone GET outside EXEC and scripts now uses [one shard read lock](architecture.md#reads) without building a transaction. This is a comparison of **two local CasketDB builds**, not a comparison with Redis. Both used the working tree based on `671f32d` with the same LINSERT change. Only the GET path differed. The SET handler, lock policy, persistence settings and Raft path did not change.
+
+### Paired TCP measurements
+
+Measured 2026-12-28 on a Ryzen 5 3500U, Linux amd64 under WSL2, ext4 virtual disk, Go 1.27.5, `CGO_ENABLED=0`, `-pgo=off`. Server and client ran in separate processes on logical CPUs 0–3 and 4–7 respectively, `GOMAXPROCS=4` each. Four logs, `appendfsync everysec`, automatic merge disabled. Each process reopened its own copy of the same stopped database, checking file digests before startup and `DBSIZE` before and after the workload. One million 10-byte keys had key-specific 3-byte values.
+
+With 50 loopback connections and pipeline depth 16, each connection replayed a deterministic trace, checking every GET value and SET reply. Latency runs from sending the pipeline to receiving each reply. This is closed-loop latency, not latency under a fixed arrival rate. The order of builds alternated between pairs. Rates and percentiles are medians across runs. Ratios are geometric means of within-pair throughput ratios, with approximate 95% Student t intervals on log ratios. The unit of repetition is a pair of fresh processes, not a reply. The intervals describe one host and one build per variant.
+
+| Workload over 1M keys | Pairs | Commands/s, base → direct GET | Throughput ratio [95% interval] | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET | 10 | 346,119 → 540,146 | 1.528 [1.357, 1.720] | 5.68 → 3.41 | 8.81 → 4.84 |
+| SET following GET | 10 | 333,797 → 327,990 | 0.957 [0.845, 1.084] | 5.85 → 6.19 | 8.85 → 9.64 |
+| SET in fresh processes | 10 | 290,598 → 304,052 | 1.085 [0.921, 1.277] | 6.89 → 6.44 | 11.13 → 10.49 |
+| Alternating GET and SET pipelines, 50/50 | 8 | 225,981 → 295,068 | 1.228 [1.139, 1.324] | 9.81 → 7.44 | 15.69 → 12.49 |
+
+Each first-series process ran 800,000 GETs then 400,000 SETs; isolated SET ran 800,000 commands. Each operation had 80,000 warm-up commands. GET was faster in all ten pairs. The subsequent SET p99 rose in eight pairs (ratio 1.125 [0.952, 1.329]); this did not repeat in isolated SET (0.921 [0.750, 1.131]). Neither series establishes a SET speedup or rules out a regression. The mixed test used 160,000 warm-up and 3.2 million timed commands per process, rewriting each key's original value so readers could check every byte. Its separate GET and SET p99 ratios were 0.799 and 0.813. These are short runs, not a soak test.
+
+Extra six-pair GET controls gave ratios of 1.362 [1.169, 1.586] for 64 hot keys and 1.368 [1.116, 1.677] for 10,000 keys at depth 16. At one million keys the ratio was 1.297 [1.050, 1.601] at depth 64 but only 1.037 [0.912, 1.180] without pipelining. These controls used 25,600 warm-up and 400,000 timed reads (128,000 without pipelining). Do not assume the pipelined gain applies to individual round trips.
+
+Separate server-only memory counters over 800,000 GETs at depth 16 dropped from 653 to 93 allocated bytes/command and from 8 to 3 allocations. These are allocation rates, not live memory. No profiler ran during the paired timings.
+
+### Repeating the working-set control
+
+For a smaller, **single-client** check, copy [get_bench_test.go](../internal/server/get_bench_test.go) to the same package on the baseline and run on each build:
+
+```bash
+CASKETDB_BENCH_GET=1 go test -run '^$' -bench '^BenchmarkServerGetWorkingSet$' -benchtime=100000x -benchmem -cpu=4 ./internal/server
+```
+
+This opt-in benchmark preloads one million keys once, then samples 64, 10,000 or one million of them at depths 1, 16 and 64. It uses the test server's manual clock and `SyncNo`. Request preparation is outside the timer. One operation is one checked RESP2 reply, including a partial final pipeline. Time and allocations include the in-process TCP client, unlike the separate-process measurements above. `BenchmarkServerPipelinedGet` remains the original 64-key, 100-byte control.
+
+For `keys=1000000/pipeline=16`, ten alternating pairs of 100,000 reads each took 5.477 → 4.383 µs/command (−20.0%). In the same series the original `BenchmarkServerPipelinedGet` took 3.157 → 2.036 µs (−35.5%). Both had p < 0.001 with the [pinned benchstat](#pipeline-benchmark-control). The corresponding pipelined SET control took 2.931 → 2.972 µs, no significant difference (p=0.739).
+
+### SET routing and lock contention
+
+A separate baseline sweep varied 1, 4, 16 and 50 connections and depths 1, 4, 16 and 64. Each trace updated 512 existing keys drawn from one shard, 256 shards of one log, or 256 shards across four logs. The generator checked each key against Bitcask's shard and log routing. These are independent pipelined SETs, **not** [atomic cross-log transactions](#atomic-two-key-writes). With 50 connections at depth 16, `INFO` reported 0.0305, 0.0484 and 0.1796 logical writes per command respectively (`everysec`, 128,000 commands). Separate `always` runs reported 41, 41 and 185 fsyncs per 16,000 commands. Each cell ran once. These counters are not syscall counts or physical disk guarantees.
+
+On the million-key SET trace at depth 16, a separate block profile attributed 2.84 s to `lockShards`, mostly waiting after a failed try-lock, and 2.79 s to `waitWritten`. These are cumulative goroutine waits, not command latency. An experimental build used blocking acquisition in shard order for independent multi-shard writes below the wide-lock threshold. In eight alternating pairs per depth (50 clients, 80,000 warm-up, 400,000 timed SETs), throughput ratios were 1.045, 0.912 and 1.006 at depths 4, 16 and 64. All three intervals included 1. At depths 16 and 64 p99 increased in every pair, by factors of 1.235 and 1.776 respectively. **Rejected:** the existing retry policy stays in place.
+
+### External GET and SET audit
+
+The external CDB-P07 audit used its author's unpublished P06 direct-read patch on `671f32d` as the baseline, **not** the release branch or the implementation measured above. Recomputing its eight blocks gave baseline / Redis 7.2.16 throughput ratios of 0.997 [0.889, 1.118] for GET and 0.734 [0.657, 0.820] for SET; p99 ratios were 1.977 and 2.140. The specialized SET batch and mixed-profile PGO builds gave SET ratios of 1.004 and 1.002 against that baseline. On six further blocks starting from identical files, neither candidate's GET or SET interval excluded 1. Neither change was adopted. The audit and the local controls do not establish a 10% lead over Redis.
+
 ## Single-key PFCOUNT
 
 For a single HyperLogLog with an invalid cached count, the candidate builds the estimator's histogram directly. It counts nonzero registers while validating sparse runs and reads four dense registers per three bytes. Only unions need the 16,384-byte array of register maxima. No result is written back. Redis can cache a count on read, so these numbers compare **two CasketDB builds**, not CasketDB with Redis.

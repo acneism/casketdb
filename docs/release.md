@@ -12,6 +12,14 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Standalone GET checks — 2026-12-28
+
+Local working tree based on `671f32d`, including the list insertion changes below. The Linux binary built from the edited sources matched the [direct GET candidate](benchmarks.md#standalone-get) byte for byte. This is not a published build or a comparison against Redis throughput.
+
+- On Windows and Linux amd64 (WSL2), Go 1.27.5: `go vet`, build and full tests with coverage passed. Bitcask reached at least 87.9%, replica 88.9% and server 88.5%. Linux `-race`, module checks and golangci-lint v2.14.0 passed. The nine opt-in TCP GET cases passed at 4,097 commands on each OS and under Linux `-race` at 65 commands with `-cpu=1,4`.
+- [Storage tests](../internal/bitcask/db_test.go) cover the overlay before write completion, private buffers, expiry, wrong type, a closed database, corruption, concurrent writes and pending proposals. The [SET batch test](../internal/server/batch_test.go) checks replacement of collections, TTLs and binary strings through merge and reopen. The differential suite passed 50,000 commands per seed (1, 97, 1234) against a disposable Redis 7.2.16.
+- The [three-voter partition test](../cmd/casketdb/get_test.go) passed three times in each read mode on Linux. Once isolated, the former leader had to return `TRYAGAIN` for a GET without confirmation under `linearizable` or `lease`; `local` could still read the applied value.
+
 ## List insertion checks — 2026-12-28
 
 Local working tree based on `671f32d`, not a release commit. See [LINSERT measurements](benchmarks.md#linsert-on-large-lists) and the separate [atomic pair controls](benchmarks.md#atomic-two-key-writes). Go 1.27.5 on Windows amd64 and Linux amd64 (WSL2): vet, build and the full test suite passed. Coverage on both was 87.8% for Bitcask, 88.9% for replica and 88.5% for server. Linux `-race` and Windows golangci-lint v2.14.0 passed.

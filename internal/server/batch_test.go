@@ -214,6 +214,63 @@ func TestPipelineFlushBeforePartialCommand(t *testing.T) {
 	}
 }
 
+func TestBatchSetRecovery(t *testing.T) {
+	dir := t.TempDir()
+	srv, db, addr := startServer(t, dir)
+	defer func() { stopServer(t, srv, db) }()
+	c := dial(t, addr)
+	c.expect(status("OK"), "SET", "ttl", "old", "PX", "60000")
+	c.expect(int64(1), "LPUSH", "list", "element")
+	c.expect(int64(1), "HSET", "hash", "field", strings.Repeat("x", maxListpackItem+1))
+	c.expect("hashtable", "OBJECT", "ENCODING", "hash")
+
+	sets := func(batch ...[]string) {
+		t.Helper()
+		r := batchReplies(t, srv, 2, batch...)
+		for range batch {
+			r.expectRead(status("OK"))
+		}
+	}
+	sets(
+		[]string{"SET", "ttl", "new"},
+		[]string{"SET", "list", "str"},
+		[]string{"SET", "k", "first"},
+		[]string{"SET", "hash", "flat"},
+		[]string{"SET", "k", "last"},
+		[]string{"SET", "empty", ""},
+		[]string{"SET", "\x00", "\x00v"},
+	)
+	c.expect(int64(-1), "PTTL", "ttl")
+	c.expect(strs("new", "str", "flat", "last", "", "\x00v"), "MGET", "ttl", "list", "hash", "k", "empty", "\x00")
+	sets([]string{"SET", "k", "one"}, []string{"SET", "k", "two"}, []string{"SET", "k", "three"})
+	c.expect("three", "GET", "k")
+
+	r := batchReplies(t, srv, 2,
+		[]string{"SET", "k", "no", "NX"},
+		[]string{"SET", "count", "1"},
+		[]string{"INCR", "count"},
+		[]string{"SET", "exp", "v", "PX", "60000"},
+	)
+	r.expectRead(nil)
+	r.expectRead(status("OK"))
+	r.expectRead(int64(2))
+	r.expectRead(status("OK"))
+	check := func() {
+		t.Helper()
+		c.expect(strs("new", "str", "flat", "three", "", "\x00v", "2", "v"), "MGET", "ttl", "list", "hash", "k", "empty", "\x00", "count", "exp")
+		c.expect(int64(-1), "PTTL", "ttl")
+		c.expect(int64(60000), "PTTL", "exp")
+	}
+	check()
+	if err := db.Merge(); err != nil {
+		t.Fatal(err)
+	}
+	stopServer(t, srv, db)
+	srv, db, addr = startServer(t, dir)
+	c = dial(t, addr)
+	check()
+}
+
 func TestBatchMSet(t *testing.T) {
 	srv, db, addr := startServer(t, t.TempDir())
 	defer stopServer(t, srv, db)

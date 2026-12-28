@@ -21,7 +21,7 @@ The key index (keydir) is 1024 shards of `map[string]entry`, chosen by FNV-1a of
 
 ## Transactions
 
-A data command, a batch of pipelined writes or an EXEC runs in one transaction. A transaction declares its scope up front:
+Except for [standalone GET](#reads), a data command, a batch of pipelined writes or an EXEC runs in one transaction. A transaction declares its scope up front:
 
 - `Keys(k1, k2, …)` locks only the shards of those keys;
 - `All()` locks every shard;
@@ -52,6 +52,8 @@ A batch that touches several logs uses two-phase commit. Each part starts with a
 Without Raft, a pipelined batch of single-key writes other than scripts skips the two-phase commit. Its part in each log commits on its own, as separate commands would, and its shard locks are released before the parts are written. Redis does not make a pipeline atomic either. MULTI/EXEC and commands with several keys keep the two-phase commit.
 
 ## Reads
+
+A standalone `GET` outside EXEC and scripts uses `DB.GetString` instead of building a transaction. The server still checks permissions and registers the read for client tracking before dispatch. The engine takes the key's shard read lock, checks for a closed database and samples the clock under the lock. It shares expiry, overlay and file reads with transactions and returns a private value before releasing the lock. GET inside EXEC and scripts uses `Tx.Get` to see staged writes. On a replicated server, even local GETs go through `Node.View` for the configured read barrier and snapshot installation check.
 
 Sealed data files are memory-mapped read-only. The mapping is created on load, on rotation and after a merge, and removed under the exclusive `filesMu` before a file is closed. The active file grows and cannot use a fixed read-only mapping on Windows. The group-commit leader mirrors successful writes in 64 KiB blocks. It publishes the block directory before advancing the atomic written boundary. Older bytes are never overwritten. Readers check the boundary first, copy a value out of a shared block or mapping, and assemble a private record for a read crossing blocks. If no mirror or mapping is available, reads fall back to `ReadAt`. Every data-file read verifies the record CRC, lengths and key.
 

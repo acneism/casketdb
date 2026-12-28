@@ -809,8 +809,22 @@ func (tx *Tx) holdsShard(i int) bool {
 	return slices.Contains(tx.shards, i)
 }
 
+func (db *DB) GetString(key string) ([]byte, bool, error) {
+	i := shardIndex(key)
+	s := &db.kd.shards[i]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if db.closed.Load() {
+		return nil, false, ErrClosed
+	}
+	return stringValue(db.readStored(i, s, key, db.nowMs()))
+}
+
 func (tx *Tx) Get(key string) ([]byte, bool, error) {
-	v, kind, ok, err := tx.GetKind(key)
+	return stringValue(tx.GetKind(key))
+}
+
+func stringValue(v []byte, kind Kind, ok bool, err error) ([]byte, bool, error) {
 	if ok && kind != 0 {
 		return nil, false, ErrWrongKind
 	}
@@ -838,11 +852,15 @@ func (tx *Tx) read(i int, s *shard, key string) ([]byte, Kind, bool, error) {
 		}
 		return op.value, op.kind, true, nil
 	}
+	return tx.db.readStored(i, s, key, tx.now)
+}
+
+func (db *DB) readStored(i int, s *shard, key string, now int64) ([]byte, Kind, bool, error) {
 	e, ok := s.m[key]
-	if !ok || e.expired(tx.now) {
+	if !ok || e.expired(now) {
 		return nil, 0, false, nil
 	}
-	v, kind, err := tx.db.groupOfShard(i).readEntry(s, key, e)
+	v, kind, err := db.groupOfShard(i).readEntry(s, key, e)
 	if err != nil {
 		return nil, 0, false, err
 	}

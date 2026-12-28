@@ -481,6 +481,9 @@ func (s *Server) run(c *client, cmd command, args [][]byte) reply {
 }
 
 func (s *Server) call(cmd command, args [][]byte) (reply, error) {
+	if cmd.name == "get" && s.cfg.Replica == nil {
+		return getReply(s.db.GetString(string(args[1])))
+	}
 	var r reply
 	fn := func(tx *bitcask.Tx) error {
 		var err error
