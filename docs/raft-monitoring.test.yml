@@ -1,0 +1,121 @@
+evaluation_interval: 1m
+tests:
+  - name: One cluster with a follower behind on both commit and apply
+    interval: 1m
+    input_series:
+      - series: 'casketdb_raft_commit_index{job="casketdb",instance="a1"}'
+        values: '100'
+      - series: 'casketdb_raft_commit_index{job="casketdb",instance="a2"}'
+        values: '98'
+      - series: 'casketdb_raft_applied_index{job="casketdb",instance="a1"}'
+        values: '100'
+      - series: 'casketdb_raft_applied_index{job="casketdb",instance="a2"}'
+        values: '97'
+      - series: 'casketdb_raft_leader{job="casketdb",instance="a1"}'
+        values: '1 0'
+      - series: 'casketdb_raft_leader{job="casketdb",instance="a2"}'
+        values: '0 0'
+      - series: 'casketdb_raft_commit_index{job="other",instance="x"}'
+        values: '900'
+      - series: 'casketdb_raft_leader{job="other",instance="x"}'
+        values: '1 1'
+    promql_expr_test:
+      - expr: max(casketdb_raft_commit_index) - casketdb_raft_applied_index
+        eval_time: 0m
+        exp_samples: []
+      - expr: scalar(max(casketdb_raft_commit_index{job="casketdb"})) - casketdb_raft_applied_index{job="casketdb"}
+        eval_time: 0m
+        exp_samples:
+          - labels: '{job="casketdb",instance="a1"}'
+            value: 0
+          - labels: '{job="casketdb",instance="a2"}'
+            value: 3
+      - expr: casketdb_raft_commit_index{job="casketdb"} - casketdb_raft_applied_index{job="casketdb"}
+        eval_time: 0m
+        exp_samples:
+          - labels: '{job="casketdb",instance="a1"}'
+            value: 0
+          - labels: '{job="casketdb",instance="a2"}'
+            value: 1
+      - expr: sum(casketdb_raft_leader{job="casketdb"}) != 1
+        eval_time: 0m
+        exp_samples: []
+      - expr: sum(casketdb_raft_leader{job="casketdb"}) != 1
+        eval_time: 1m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+
+  - name: Independent logs and loss of the leader in cluster b only
+    interval: 1m
+    input_series:
+      - series: 'casketdb_raft_commit_index{job="casketdb",cluster="a",instance="a1"}'
+        values: '100 100'
+      - series: 'casketdb_raft_commit_index{job="casketdb",cluster="a",instance="a2"}'
+        values: '98 98'
+      - series: 'casketdb_raft_commit_index{job="casketdb",cluster="b",instance="b1"}'
+        values: '500 500'
+      - series: 'casketdb_raft_commit_index{job="casketdb",cluster="b",instance="b2"}'
+        values: '493 493'
+      - series: 'casketdb_raft_applied_index{job="casketdb",cluster="a",instance="a1"}'
+        values: '100 100'
+      - series: 'casketdb_raft_applied_index{job="casketdb",cluster="a",instance="a2"}'
+        values: '97 97'
+      - series: 'casketdb_raft_applied_index{job="casketdb",cluster="b",instance="b1"}'
+        values: '499 499'
+      - series: 'casketdb_raft_applied_index{job="casketdb",cluster="b",instance="b2"}'
+        values: '490 490'
+      - series: 'casketdb_raft_leader{job="casketdb",cluster="a",instance="a1"}'
+        values: '1 1'
+      - series: 'casketdb_raft_leader{job="casketdb",cluster="a",instance="a2"}'
+        values: '0 0'
+      - series: 'casketdb_raft_leader{job="casketdb",cluster="b",instance="b1"}'
+        values: '1 0'
+      - series: 'casketdb_raft_leader{job="casketdb",cluster="b",instance="b2"}'
+        values: '0 0'
+    promql_expr_test:
+      - expr: max by (cluster) (casketdb_raft_commit_index{job="casketdb"}) - on (cluster) group_right casketdb_raft_applied_index{job="casketdb"}
+        eval_time: 0m
+        exp_samples:
+          - labels: '{job="casketdb",cluster="a",instance="a1"}'
+            value: 0
+          - labels: '{job="casketdb",cluster="a",instance="a2"}'
+            value: 3
+          - labels: '{job="casketdb",cluster="b",instance="b1"}'
+            value: 1
+          - labels: '{job="casketdb",cluster="b",instance="b2"}'
+            value: 10
+      - expr: sum(casketdb_raft_leader{job="casketdb"}) != 1
+        eval_time: 0m
+        exp_samples:
+          - labels: '{}'
+            value: 2
+      - expr: sum by (cluster) (casketdb_raft_leader{job="casketdb"}) != 1
+        eval_time: 0m
+        exp_samples: []
+      - expr: sum by (cluster) (casketdb_raft_leader{job="casketdb"}) != 1
+        eval_time: 1m
+        exp_samples:
+          - labels: '{cluster="b"}'
+            value: 0
+
+  - name: Missing cluster metrics are not zero lag
+    interval: 1m
+    input_series:
+      - series: 'up{job="casketdb",cluster="a",instance="a1"}'
+        values: '1'
+      - series: 'up{job="casketdb",cluster="b",instance="b1"}'
+        values: '0'
+      - series: 'casketdb_raft_commit_index{job="casketdb",cluster="a",instance="a1"}'
+        values: '100'
+    promql_expr_test:
+      - expr: up{job="casketdb"} == 0
+        eval_time: 0m
+        exp_samples:
+          - labels: 'up{job="casketdb",cluster="b",instance="b1"}'
+            value: 0
+      - expr: absent(casketdb_raft_commit_index{job="casketdb",cluster="b"})
+        eval_time: 0m
+        exp_samples:
+          - labels: '{job="casketdb",cluster="b"}'
+            value: 1

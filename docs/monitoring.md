@@ -55,15 +55,56 @@ A cluster node also exports:
 
 ## Useful queries
 
+The 99th percentile command time and the average fsync time, both in seconds:
+
 ```promql
 histogram_quantile(0.99, rate(casketdb_command_duration_seconds_bucket[5m]))
 rate(casketdb_bitcask_fsync_seconds_total[5m]) / rate(casketdb_bitcask_fsyncs_total[5m])
-max(casketdb_raft_commit_index) - casketdb_raft_applied_index
-sum(casketdb_raft_leader) != 1
-changes(casketdb_raft_term[10m]) > 3
 ```
 
-The first is the 99th percentile command time, the second the average fsync time. The third is how far each node lags behind the cluster in log entries: a node that keeps growing this number cannot keep up. The last two catch a cluster without exactly one leader and frequent elections.
+### Raft lag and leadership
+
+**One cluster per job.** If `job="casketdb"` covers exactly one Raft cluster, subtract each node's applied index from the highest observed commit index. `scalar` turns the unlabeled maximum into a number so the result keeps each node's `instance`. The second query flags a leader count other than one.
+
+```promql
+scalar(max(casketdb_raft_commit_index{job="casketdb"})) - casketdb_raft_applied_index{job="casketdb"}
+sum(casketdb_raft_leader{job="casketdb"}) != 1
+```
+
+**Several clusters in one job.** Give every target a stable `cluster` label, unique to its cluster. Indexes in independent logs are not comparable. For example, replace `static_configs` in the scrape job above with:
+
+```yaml
+static_configs:
+  - targets: ["10.0.0.1:9121", "10.0.0.2:9121", "10.0.0.3:9121"]
+    labels: {cluster: "a"}
+  - targets: ["10.0.1.1:9121", "10.0.1.2:9121", "10.0.1.3:9121"]
+    labels: {cluster: "b"}
+```
+
+Match each cluster's maximum to all its nodes with `group_right`. Count leaders separately per cluster too:
+
+```promql
+max by (cluster) (casketdb_raft_commit_index{job="casketdb"}) - on (cluster) group_right casketdb_raft_applied_index{job="casketdb"}
+sum by (cluster) (casketdb_raft_leader{job="casketdb"}) != 1
+```
+
+**On each node**, compare its own commit and applied indexes to measure the local apply backlog. Both backlog and cluster lag are in log entries, not seconds. A node can have no local backlog and still be behind the cluster. The second query flags frequent term changes.
+
+```promql
+casketdb_raft_commit_index{job="casketdb"} - casketdb_raft_applied_index{job="casketdb"}
+changes(casketdb_raft_term{job="casketdb"}[10m]) > 3
+```
+
+Scrapes are not simultaneous. Use an alert `for` interval spanning several scrapes to avoid paging on transient elections. A leader count is a signal to investigate, not proof that two leaders served in the same term.
+
+Check scrape failures and missing series separately. With no commit samples, `scalar` returns `NaN`; a missing cluster can disappear from grouped results altogether. Neither means zero lag or a healthy cluster. Check `absent` for each expected cluster (omit `cluster` for the single-cluster job) and each required metric:
+
+```promql
+up{job="casketdb"} == 0
+absent(casketdb_raft_commit_index{job="casketdb",cluster="b"})
+```
+
+Run the [query tests](raft-monitoring.test.yml) from the repository root with `promtool test rules docs/raft-monitoring.test.yml` (Prometheus 3.17.0).
 
 ## Logs
 
@@ -89,4 +130,4 @@ time=2026-10-01T15:04:05.000+00:00 level=INFO msg="ACL user changed" component=a
 
 A node logs what ran on it: in a cluster, a change to users or a FLUSHDB appears only in the log of the leader that ran it. Attempts refused by the [AUTH limit](configuration.md#client-limits) and commands denied by ACL are not logged; `ACL LOG` lists the denials. Every successful AUTH writes a line, so clients that open a connection per request fill the log quickly; `-log-level warn` keeps the failed logins but drops the info records too.
 
-`INFO` answers most of the counters and gauges in the Redis format, but not the latency histogram, the fsync time or the Raft commit and last index.
+`INFO` reports most counters and gauges in Redis format, including `raft_commit_index`, `raft_applied_index` and `raft_last_index` on cluster nodes. The latency histogram and fsync time are available only through metrics.
