@@ -40,6 +40,7 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Fixed
 
+- Fail [benchmark comparisons](docs/benchmarks.md#pipeline-benchmark-control) on missing rounds, disjoint selections or `benchstat` errors instead of writing a misleading summary. Record both commits and tool versions, and check pipelined command counts outside the timed loop.
 - Recheck command and key permissions at EXEC and before applying a buffered write batch. An already queued command that lost permission returns `NOPERM` without executing or registering tracked reads; permitted neighbors still run.
 - Stop accepting writes after a failed log rotation, including a failure while reserving a cross-log commit marker. Restart and check the outcome before retrying.
 - Flush complete replies before waiting for the rest of a partial pipelined command. Reject pipelined writes from RESP2 subscribers just like individual writes.

@@ -1,6 +1,6 @@
 # Benchmarks
 
-All numbers below were measured on one machine: AMD Ryzen 5 3500U (4 cores, 8 threads), Windows 10 and Linux under WSL2 on the same laptop. The latest write measurements and the earlier Redis and etcd comparison are separate experiments.
+The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
 ## Pipelined writes on the release candidate
 
@@ -229,6 +229,27 @@ gh workflow run bench.yml --ref my-branch -f base=v0.11.1 -f bench=BenchmarkServ
 The summary and the `benchmarks` artifact identify both resolved commits, Go versions, the pinned `benchstat` version, filter and round count. The artifact contains `metadata.txt`, `base.txt`, `head.txt` and `benchstat.txt`. Each reported benchmark must have one sample per round on its side, and at least one benchmark must match by package and name across both builds. If these checks fail or `benchstat` fails or produces no output, the workflow stops before writing the summary.
 
 A full run takes about an hour. Short runs can check the workflow but cannot establish a speedup. Review sample counts, confidence intervals and significance in `benchstat`, and confirm surprising changes locally. Shared runners are noisy; do not compare numbers across runs.
+
+### Pipeline benchmark control
+
+[Benchmarks run 52264313711](https://github.com/acneism/casketdb/actions/runs/52264313711) on 2026-12-28 compared [07789b2](https://github.com/acneism/casketdb/commit/07789b2457159d92e4bc900161ae66eb9d4d6567) with [2e73b99](https://github.com/acneism/casketdb/commit/2e73b99f2e80d7258e4c69af01fd91f7004c2aa8). Both revisions already counted partial pipelines correctly. Only the benchmark checks, workflows and documentation changed, not the server. This run checked the measurement process, not performance against Redis.
+
+The Linux amd64 runner reported an AMD EPYC 9V74, `GOMAXPROCS=4` and Go 1.27.5 on both sides. The filter was `^BenchmarkServer(Parallel)?Pipelined(Set|Get|Incr)$`. Ten interleaved rounds yielded 40 samples per build. Times below are the rounded `benchstat` estimates in ns per command. Allocation figures were identical across all samples of each benchmark.
+
+| Pipeline | Base ns/op | Head ns/op | p-value | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SET | 1,140 ± 3% | 1,142 ± 1% | 0.985 | 713 | 5 |
+| GET | 1,090 ± 1% | 1,109 ± 2% | 0.159 | 864 | 10 |
+| INCR | 617.7 ± 2% | 620.4 ± 2% | 0.210 | 127 | 5 |
+| Parallel SET | 609.8 ± 2% | 603.7 ± 2% | 0.631 | 719 | 5 |
+
+`benchstat` found no significant timing difference for any of the four benchmarks. The downloaded archive matched GitHub's SHA-256 digest (`e9f3dab306b1006ed761f019c7d3958f810bb6d14a34f9486b365aba476255f3`). Reprocessing the raw files reproduced `benchstat.txt` byte for byte. While GitHub retains the artifact, repeat the check from a fresh directory:
+
+```bash
+gh run download 52264313711 -R acneism/casketdb -n benchmarks
+go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce base.txt head.txt > replay.txt
+cmp benchstat.txt replay.txt
+```
 
 ## Methodology notes
 

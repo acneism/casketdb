@@ -12,6 +12,12 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Packaging and benchmark checks — 2026-12-28
+
+On `07789b2`, [CI](https://github.com/acneism/casketdb/actions/runs/52182419162) passed all eight jobs after GitHub assigned a macOS runner. [Nightly](https://github.com/acneism/casketdb/actions/runs/52182419141) passed the vulnerability scan, three fault scenarios, five fuzz targets and packaging. Making the staged license copies writable by their owner fixed the cleanup failure on `34f129e` without changing permissions in the Go module cache. All six archives passed checksum, build metadata and license checks. Publication was skipped on the release branch.
+
+The [pipeline benchmark control](benchmarks.md#pipeline-benchmark-control) compared `07789b2` and `2e73b99` on one runner. Its 80 samples check the benchmark workflow, not the release gates for a later commit.
+
 ## Checks on 34f129e — 2026-12-28
 
 [CI](https://github.com/acneism/casketdb/actions/runs/52180538528) passed all eight jobs, including native Linux, macOS and Windows tests, the Linux race suite, Redis differential and a TLS container restart on the same volume. Linux coverage was 87.7% for Bitcask, 88.9% for replica and 88.2% for server. The vulnerability scan passed despite a warning when it tried to restore the Go cache a second time.
