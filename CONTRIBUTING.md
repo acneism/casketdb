@@ -109,6 +109,8 @@ go test -run '^$' -bench '^BenchmarkWriteBatch16$' -benchmem -benchtime=4096x ./
 
 `BenchmarkWriteBatch16` measures batches of 16 already parsed commands, including the write and RESP2 replies, without TCP or fsync. It seeds the pop benchmarks before timing so that every pop returns a member. Compare equal iteration counts: the collection size affects the cost per batch.
 
+For MSET, [choose the same working set](docs/benchmarks.md#mset-working-sets) on both builds. The `mset-fixed-*` cases preload a million keys. Use [BenchmarkStage](docs/benchmarks.md#staging-string-keys) to isolate transaction staging from the log and network.
+
 Fsync time varies a lot between runs. When you compare two builds, alternate their runs instead of running one after the other; see [benchmarks](docs/benchmarks.md#methodology-notes).
 
 ## Code style

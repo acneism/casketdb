@@ -13,6 +13,7 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Added
 
+- [MSET benchmarks](docs/benchmarks.md#mset-working-sets) for hot and distributed keys, including updates to a prefilled million-key database, and [staging benchmarks](docs/benchmarks.md#staging-string-keys) for distinct and repeated keys.
 - [Nightly builds](docs/release.md#nightly-builds) for Windows, Linux and macOS on amd64 and arm64. The workflow publishes a pre-release with SHA-256 checksums after nightly and push CI checks pass for a new `main` revision.
 - Lua scripts and functions through [github.com/acneism/lua](https://github.com/acneism/lua): EVAL, EVALSHA, EVAL_RO, EVALSHA_RO, SCRIPT LOAD, EXISTS, FLUSH and KILL, FCALL, FCALL_RO, and FUNCTION LOAD, DELETE, FLUSH, LIST, STATS, DUMP, RESTORE and KILL. A script runs as one transaction on the keys it declares and replicates as its effects. Function libraries are stored in `SYSTEM` and replicated like users. Trigonometric functions come from [github.com/acneism/lua-libm](https://github.com/acneism/lua-libm), LGPL-2.1-or-later, and match Redis to the last bit. See [scripts and functions](docs/commands.md#scripts-and-functions) and [ADR 13](docs/adr/0013-lua-scripting.md).
 - TIME.

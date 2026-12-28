@@ -47,6 +47,45 @@ On Windows amd64, run `go test -run '^$' -bench '^BenchmarkWriteBatch16$' -bench
 
 With the same five-run method, `BenchmarkOrderedUpdate` (100,003 updates) fell from 108 to 8 B/op with or without a change of rank. The median paired speedup was 1.54× without a move and 2.39× with a move. `BenchmarkReadPipeline16/mset` (25,000 batches) used 63.3 → 24.7 µs per pipeline. `BenchmarkFollowerApply/keys=64` (4,096 iterations) used 80,097 → 30,402 B/op and 204 → 132 allocations/op. These are isolated measurements, not TCP or replicated cluster throughput.
 
+### MSET working sets
+
+One `BenchmarkWriteBatch16` iteration runs **16 parsed MSET commands**, each with ten key/value pairs and the value `abc`. All 160 keys in a batch are distinct. The timer includes the log write, RESP2 encoding and reply checks, not TCP, parsing or a per-command fsync. The test server uses `SyncNo` with automatic merge off. These are **different workloads on one build**, not a speedup or a comparison with Redis.
+
+| ID | Sub-benchmark | Initial keys | Timed key sequence | µs/batch | B/batch | Allocs/batch |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| A | `mset` | 0 | Original sequential sweep, wrapping at 1,000,000 | 158.5 ± 8% | 48,847 | 221 |
+| B | `mset-hot160` | 0 | Repeat keys 0–159 | 76.47 ± 3% | 36,772 | 212 |
+| C | `mset-fixed-hot160` | 1,000,000 | Repeat the first 160 keys of a permutation | 89.61 ± 6% | 37,605 | 221 |
+| D | `mset-fixed-random` | 1,000,000 | Walk the entire permutation, then repeat | 159.6 ± 6% | 38,610 | 222 |
+
+C and D start with the same sequential fill and use `math/rand/v2` with `NewPCG(1, 2)`. Each pass of D takes 6,250 batches without replacement. The benchmark checks the key count before and after timing. It prepares up to 256 batches at a time outside the timer. Whole-process profiles still include preparation and seeding; `alloc_space` is cumulative allocation, not live heap or RSS.
+
+The timing gap between C and D persists without growth in key count. It does not isolate cache misses, shard distribution or GC. A and B also differ in key length and how many keys they insert. Compare the **same row** at the same iteration count across builds.
+
+Measured 2026-12-28 on the working tree based on [9babb29](https://github.com/acneism/casketdb/commit/9babb2942a2fa72cd303b98f27d3a6900a7fb240), with only test and documentation changes. Linux amd64 under WSL2, Ryzen 5 3500U, Go 1.27.5, `-cpu=4`. The table shows `benchstat` medians and 95% confidence intervals for time. All eight samples per row agreed on bytes and allocation counts. To run each workload once:
+
+```bash
+go test -run '^$' -bench '^BenchmarkWriteBatch16$/^mset' -benchtime=15000x -benchmem -cpu=4 -count=1 ./internal/server
+```
+
+For the table, build once with `go test -c -o server.test ./internal/server`. Run one sub-benchmark per process in the order `ABDC`, `BCAD`, `CDBA`, `DACB`, then repeat those four rounds. For example, A uses `./server.test -test.run '^$' -test.bench '^BenchmarkWriteBatch16$/^mset$' -test.benchtime=15000x -test.benchmem -test.cpu=4 -test.count=1`. Keep all 32 samples and use the [pinned benchstat](#pipeline-benchmark-control).
+
+For a separate profile of D, change the filter to `^BenchmarkWriteBatch16$/^mset-fixed-random$` and add `-test.memprofile=fixed.mem -test.cpuprofile=fixed.cpu`. Use `go tool pprof -alloc_space -lines -traces server.test fixed.mem` and `go tool pprof -lines -traces server.test fixed.cpu`. Separate stacks at the prefill call `run(batch[:])` from those at the timed call `run(batches[i][:])` in [the harness](../internal/server/hotpath_test.go).
+
+In one such profile, all allocation samples attributed to `shard.set` came from prefill. Its update stacks still accounted for 1.08 of its 2.37 cumulative CPU seconds. `changes.reserve` accounted for about 237 MB of sampled allocation space on the update stacks alone. These are sampling estimates, not proof of zero allocations elsewhere or a prediction of time saved by reuse.
+
+### Staging string keys
+
+```bash
+go test -run '^$' -bench '^BenchmarkStage$' -benchtime=10000x -benchmem -cpu=4 -count=8 ./internal/bitcask
+```
+
+One operation stages 1, 8, 15, 16, 17, 32, 64, 160 or 512 writes into a fresh `Tx`. `unique` uses distinct keys, `repeat1` reuses one key and `repeat16` cycles over 16 keys when there are more than 16 writes. An untimed probe gets the real `keyHint` from shard selection and counts list capacity increases after the initial allocation. Only staging is timed, without file I/O, networking or locks. `unique/op` counts distinct changes, `list-cap/op` counts final slots and `indexed/op` is 1 if the index exists. `list-grows/op` does **not** count internal Go map growth.
+
+On the same build, none of the 23 cases grew the list after its initial allocation. Sixteen unique writes used 1,024 B and one allocation. Seventeen writes cycling over 16 keys used 2,008 B and five allocations: the hint was 17, so `reserve` created an index even though only 16 keys changed. At 160 writes, `unique` reserved 160 slots (16,088 B), `repeat16` reserved 32 (3,928 B) and `repeat1` reserved two (112 B). These are bytes per staging operation, not per command.
+
+**Rejected experiment.** The external CDB-P02 audit on `9babb29` (Go 1.27.5, Linux amd64, Xeon Platinum 8573C, `-cpu=4`) tested a bounded `sync.Pool` for string-key changes. In ten interleaved pairs the original `mset` workload dropped from 48,848 to 32,789 B/batch, but time did not improve significantly (149,498 → 156,555 ns/batch, p=0.393). Pipelined GET rose from 864 to 880 B/command and `Tx` grew from 224 to 232 bytes. The audit did not establish the allocator mechanism. The RC does not include the pool.
+
 ### List position index
 
 On 2026-12-28, two Linux amd64 working trees based on `43dcfb7` with Go 1.27.5 and Raft v0.3.12 differed in how they indexed list positions. These measurements preceded the EXEC and batch ACL changes. Alternate the order of the two builds for five pairs, running this once per build per pair:

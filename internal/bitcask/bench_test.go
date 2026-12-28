@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -75,6 +76,59 @@ func BenchmarkPutParallel(b *testing.B) {
 			benchParallelPuts(b, benchDB(b, SyncNo, logs))
 		})
 	}
+}
+
+func BenchmarkStage(b *testing.B) {
+	db := &DB{opts: DefaultOptions(), kd: newKeydir()}
+	for _, n := range []int{1, 8, 15, 16, 17, 32, 64, 160, 512} {
+		b.Run("writes="+strconv.Itoa(n), func(b *testing.B) {
+			b.Run("unique", func(b *testing.B) { benchStage(b, db, n, n) })
+			b.Run("repeat1", func(b *testing.B) { benchStage(b, db, n, 1) })
+			if n > 16 {
+				b.Run("repeat16", func(b *testing.B) { benchStage(b, db, n, 16) })
+			}
+		})
+	}
+}
+
+func benchStage(b *testing.B, db *DB, writes, distinct int) {
+	keys := make([]string, writes)
+	for i := range keys {
+		keys[i] = strings.Clone(strconv.Itoa(i % distinct))
+	}
+	op := pendingOp{value: []byte("abc")}
+	probe := db.begin(Keys(keys...), true)
+	hint := probe.keyHint
+	growths := 0
+	for _, key := range keys {
+		before := cap(probe.pending.list)
+		probe.stage(key, op)
+		if before != 0 && cap(probe.pending.list) > before {
+			growths++
+		}
+	}
+	probe.release()
+
+	b.ReportAllocs()
+	var tx Tx
+	for b.Loop() {
+		tx = Tx{writable: true, keyHint: hint}
+		for _, key := range keys {
+			tx.stage(key, op)
+		}
+	}
+	if got := len(tx.pending.list); got != distinct {
+		b.Fatalf("staged %d distinct keys, want %d", got, distinct)
+	}
+	indexed := 0
+	if tx.pending.index != nil {
+		indexed = 1
+	}
+	b.ReportMetric(float64(hint), "keyHint/op")
+	b.ReportMetric(float64(len(tx.pending.list)), "unique/op")
+	b.ReportMetric(float64(cap(tx.pending.list)), "list-cap/op")
+	b.ReportMetric(float64(growths), "list-grows/op")
+	b.ReportMetric(float64(indexed), "indexed/op")
 }
 
 func BenchmarkCrossLogPairParallel(b *testing.B) {
