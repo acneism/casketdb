@@ -349,11 +349,60 @@ func TestGetString(t *testing.T) {
 	}
 	check(key, value, true, nil)[0] = 'y'
 	check(key, value, true, nil)
-	clk.Advance(time.Millisecond)
+	if err := db.View(Keys(key), func(tx *Tx) error {
+		clk.Advance(time.Millisecond)
+		v, ok, err := tx.Get(key)
+		if err != nil || !ok || string(v) != value {
+			return fmt.Errorf("GET in view opened before expiry = %q, %t, %v", v, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	check(key, "", false, nil)
 	check("typed", "", false, nil)
+	clk.Advance(time.Millisecond)
+	check(key, "", false, nil)
+	check("empty", "", true, nil)
 	mustClose(t, db)
 	check("empty", "", false, ErrClosed)
+}
+
+func TestGetStringDuringMergeAndClose(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir, multiOptions(4))
+	var ready, readers sync.WaitGroup
+	defer readers.Wait()
+	defer mustClose(t, db)
+	put(t, db, "key", "one", 0)
+	for range 4 {
+		ready.Add(1)
+		readers.Go(func() {
+			for i := 0; ; i++ {
+				v, ok, err := db.GetString("key")
+				if i == 0 {
+					ready.Done()
+				} else if errors.Is(err, ErrClosed) {
+					return
+				}
+				if err != nil || !ok || (string(v) != "one" && string(v) != "two") {
+					t.Errorf("concurrent GetString = %q, %t, %v", v, ok, err)
+					return
+				}
+				v[0] = 'x'
+			}
+		})
+	}
+	ready.Wait()
+	for range 3 {
+		for range 8 {
+			put(t, db, "key", "two", 0)
+			put(t, db, "key", "one", 0)
+		}
+		if err := db.Merge(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestExpiredValueDoesNotResurrect(t *testing.T) {

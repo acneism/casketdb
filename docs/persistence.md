@@ -24,6 +24,21 @@ In a cluster, durability of acknowledged writes comes from the Raft log, which i
 
 A batch in one log is atomic: a batch cut off by a crash is dropped on the next start. A batch that touches keys in several logs uses two-phase commit: its parts are written to every log first, then a commit record to each. It updates the index only after both phases finish, while it still holds its shard locks. Readers cannot see a half-committed batch. A pipeline of commands that each touch one key, such as SET or LPUSH, is the exception. Its parts in different logs commit on their own, as separate commands would, so a crash can keep some of its commands and lose others. MULTI/EXEC and commands with several keys stay atomic after a process crash. To keep that guarantee across a power loss, use `appendfsync always`; see [crash recovery](#crash-recovery).
 
+### Standalone crash contract
+
+These are checkpoints, not a single timeline: `always` waits for sync **before** replying. A process crash leaves the OS page cache intact. A power loss need not.
+
+| Checkpoint | Independent pipelined SETs across logs | Atomic cross-log MSET |
+| --- | --- | --- |
+| Space reserved, records queued | Readers may see an in-memory value before the write finishes. Reservation alone does not survive a crash. | Shard locks still held; no new value published. |
+| Data written, no commit record | Each complete log batch can survive independently. A partial tail is not a complete batch. | Recovery rolls back uncommitted parts. With `always`, all data parts must sync before the first commit record is queued. |
+| Commit records | None. Repeated writes to a key in one batch can share one final record. | One surviving marker suffices for process-crash recovery. Normal execution waits for all markers before publishing the new values. |
+| Successful sync | Covers the sequences synced in each log, not a global transaction. | With `always`, data and then markers pass separate sync barriers before publication. |
+| Successful reply | All affected write sequences have completed; `always` also waits for all required syncs. | The committed values have been published. `everysec` does not guarantee atomicity across power loss. |
+| Clean close and reopen | Queued writes are drained and active files synced. The last write wins for each key. | Recovery preserves the committed batch, subject to subsequent writes. |
+
+See the [multi-log tests](../internal/bitcask/multilog_test.go) for missing parts, repeated keys, write/sync errors and policy changes. The [process crash test](../cmd/casketdb/crash_test.go) kills the server after the last reply, not at every intermediate checkpoint.
+
 A data log write, fsync or file rotation failure is sticky. The database rejects further writes and reports the original failure on `SAVE` and shutdown even with an empty queue. It still closes files and releases locks. A rotation can fail while reserving a commit record after another log has already received one. An error is not proof of rollback. Fix the disk, restart and check the recovered state before retrying a non-idempotent command. Do not rely on the page cache after a failed fsync.
 
 ## Crash recovery

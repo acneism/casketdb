@@ -132,9 +132,10 @@ func TestIndependentPartsWriteNoCommitRecords(t *testing.T) {
 		return st.Size()
 	}
 	before := []int64{size(0), size(1)}
-	if err := db.Update(Keys(a, b).Independent(), func(tx *Tx) error {
-		tx.Put(a, []byte("new"), 0)
+	if err := db.Update(Keys(a, b, a).Independent(), func(tx *Tx) error {
+		tx.Put(a, []byte("first"), 0)
 		tx.Put(b, []byte("new"), 0)
+		tx.Put(a, []byte("new"), 0)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

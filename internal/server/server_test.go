@@ -124,7 +124,11 @@ func encode(args ...string) string {
 
 func (c *testConn) do(args ...string) any {
 	c.t.Helper()
-	if _, err := io.WriteString(c.conn, encode(args...)); err != nil {
+	payload := encode(args...)
+	if err := c.conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		c.t.Fatal(err)
+	}
+	if _, err := io.WriteString(c.conn, payload); err != nil {
 		c.t.Fatal(err)
 	}
 	return c.read()
@@ -219,6 +223,35 @@ func (c *testConn) expect(want any, args ...string) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		c.t.Fatalf("%q: got %#v, want %#v", args, got, want)
+	}
+}
+
+func TestCommandRenewsDeadline(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	c := &testConn{t: t, conn: client, r: bufio.NewReader(client)}
+	done := make(chan error, 1)
+	go func() {
+		defer peer.Close()
+		want := encode("PING")
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(peer, buf); err != nil {
+			done <- err
+			return
+		}
+		if string(buf) != want {
+			done <- fmt.Errorf("got %q, want %q", buf, want)
+			return
+		}
+		_, err := io.WriteString(peer, "+PONG\r\n")
+		done <- err
+	}()
+	if err := client.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	c.expect(status("PONG"), "PING")
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

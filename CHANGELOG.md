@@ -49,6 +49,7 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Fixed
 
+- Renew the [server test client's](internal/server/server_test.go) I/O deadline for each command so long test sequences do not inherit an expired socket timeout. Server timeouts are unchanged.
 - Fix the [Raft monitoring examples](docs/monitoring.md#raft-lag-and-leadership) to report lag per node and count leaders separately per cluster. Add `promtool` tests for lag, leader loss and missing metrics.
 - Fail [benchmark comparisons](docs/benchmarks.md#pipeline-benchmark-control) on missing rounds, disjoint selections or `benchstat` errors instead of writing a misleading summary. Record both commits and tool versions, and check pipelined command counts outside the timed loop.
 - Recheck command and key permissions at EXEC and before applying a buffered write batch. An already queued command that lost permission returns `NOPERM` without executing or registering tracked reads; permitted neighbors still run.

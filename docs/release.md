@@ -12,6 +12,14 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## P10 and CDB-07 checks
+
+Local checks based on `28e20d8`, Go 1.27.5, Windows amd64 and Linux amd64 under WSL2. The [server test client](../internal/server/server_test.go) previously set one absolute deadline when dialing. A `net.Pipe` regression with an expired deadline failed immediately on PING (`write pipe: i/o timeout`). `testConn.do` now sets one ten-second budget for the write and reply **after** encoding each command. Direct reads, explicit short deadlines, benchmark clients and production timeouts are unchanged.
+
+- The deadline and [RESP chunk-boundary tests](../internal/resp/resp_test.go) passed 20 Linux `-race` repetitions. Large tracking replies, sorted-set model, partial pipeline flush and client limits passed two each. The earlier external P10 timeouts remain failures of those runs, not proof of a data race or evidence that every timeout had the same cause.
+- The [GET regressions](../internal/bitcask/db_test.go) check the inclusive expiry boundary against a transaction opened before expiry, and mutate returned buffers during concurrent writes, merge and close. The [P10 clock candidate](benchmarks.md#p10-get-clock-candidate) was applied only to a temporary copy with the same deadline fix. Its focused GET and independent-log checks passed five Linux `-race` repetitions.
+- The RC with test changes and the isolated candidate each passed the Linux package suite under `-race` and 150,000 differential commands against disposable Redis 7.2.16 instances (seeds 1, 97 and 1234). These are correctness checks, not performance measurements or [release certification](#release-gates).
+
 ## Local GET/SET checks — 2026-12-29
 
 Working tree based on `c0e835c`, with test and documentation changes only. Go 1.27.5 on Windows amd64 and Linux amd64 under WSL2. These are local checks, not a new CI run or a release certification.

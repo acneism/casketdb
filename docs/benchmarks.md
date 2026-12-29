@@ -284,6 +284,34 @@ On the million-key SET trace at depth 16, a separate block profile attributed 2.
 
 ## GET and SET follow-up
 
+### P09 sustained GET and SET audit
+
+The external CDB-P09 report tested `c0e835c` against Redis 7.2.16 (one I/O thread) on a cloud Xeon, **not** the [Azure A/A host](#azure-getset-aa-pilot). We rechecked the supplied rows, not the binaries. Both used `everysec`, 50 connections, depth 16, one million nine-byte keys and three-byte values. Warm-up and measurement used different seeds. GET and SET started from separate stopped snapshots; SET rewrote the original values, so a correct reply and cardinality do not establish recovery of a changed value.
+
+| Operation | Saturation window | CasketDB / Redis throughput, pairs 1 and 2 | Geometric mean | Skipped at 100k/s, CasketDB / Redis |
+| --- | ---: | ---: | ---: | ---: |
+| GET | 10 s | 0.683 / 0.773 | 0.727 | 34,544 / 106,432 |
+| SET | 30 s | 0.764 / 0.847 | 0.805 | 80,400 / 96,496 |
+
+All 16 runs balanced planned = admitted + skipped and admitted = completed. Per-second totals accounted for 47,959,449 replies in the timed windows; another 8,583 during drain brought the total to 47,968,032. Saturation rates count only in-window replies. Two pairs are exploratory, not evidence of a regression against a different workload or of a 10% lead.
+
+Skipped counts are **commands** across two fixed-offer runs per engine and operation (two million planned). Both clients skipped late pipelines. In the report's separate stub, a pause caused 384 of 3,200 commands to be skipped while p99 among completed requests **fell** from 5.064 to 3.966 ms. Survivor p99 is not an equal-load comparison. Keep the [scheduled queues](#matched-load), count late work and bound the time allowed to drain it.
+
+The four separate diagnostic traces account for 800,000 SET acknowledgements. At depth 16, 24,032 of 25,000 groups (96.128%) waited for four journals, averaging 15.884 locked shards and 3.961 journals. At depth 1 all groups were singletons. The [reader regression](../internal/resp/resp_test.go) checks the same 16 frames delivered one, four or sixteen at a time: only complete buffered frames are ready. The [persistent worker](#one-drain-worker-per-log) already failed to help consistently; do not infer a scheduling fix from fan-out alone.
+
+One correction: 33 bytes is the size of a **stored record** for this plain SET, not necessarily the growth per reply. The two saturation SET runs grew by 186,216,261 and 185,000,574 bytes, equivalent to 43 and 50 fewer records than completed commands. [Repeated keys](../internal/bitcask/changes.go) in a group can share a record; the timed rows cannot identify individual duplicates. The 126 and 124 successful file syncs are not directly comparable with Redis pending or delayed sync counters. See the [crash contract](persistence.md#standalone-crash-contract).
+
+### P10 GET clock candidate
+
+**Not adopted.** The RC reads the clock before looking up a standalone GET key. The isolated P10 candidate looks up the key once under the same shard read lock, then checks the clock only for a nonzero expiry. A counting clock confirmed one call on the RC versus zero on the candidate for misses and non-expiring hits, and one on both for expiring hits. Transactions keep their fixed timestamp. These are call counts, not syscall counts or evidence of a speedup. See the [correctness checks](release.md#p10-and-cdb-07-checks).
+
+The P10 recalculation of the [64 Azure rows](azure-aa-2026-12-29.csv) agrees with the [pilot](#azure-getset-aa-pilot). It uses the same observations, not a replication. Do not size a 4+4 release test from the 2+2 pilot. The four target-host steps remain open:
+
+1. Run fresh-process A/A on the intended Azure host. Use its paired variation to fix the sample size and predeclare a useful GET effect, latency limits and a drain deadline. Require every scheduled reply to be accounted for; reject incomplete runs as evidence of equal load.
+2. Profile baseline and candidate separately using the real clock, then alternate unprofiled pairs from identical snapshots. Test 50 × 16, low concurrency and depth 1, with misses, immortal hits, long-TTL hits, mixed keys and unchanged SET. Include at least 30 s of sustained SET, per-second counts and scheduled load. The manual-clock working-set benchmark cannot decide this change.
+3. Only consider adopting the candidate if GET improves repeatably without material control or tail regressions. Screen Redis 8.12.2 with one and three I/O threads separately on the target, then compare the selected reference against the approved RC under the [release criteria](#paired-redis-8122-check).
+4. Recheck SET at 4, 8 and 50 clients: batch widths, shard acquisition, post-release waits and logical writes. Preserve routing, error handling, write and sync barriers and atomic commit ordering. Do not repeat the rejected worker or unconditional yield as new proposals.
+
 ### P08 routing audit
 
 CDB-P08 studied the actual RC (`c0e835c`), not the unpublished baseline from [P07](#external-get-and-set-audit). Rechecking the 24 TCP rows, 40 engine diagnostics and 16 candidate rows confirmed its conclusions. In six alternating pairs on a cloud Xeon, CasketDB / Redis 7.2.16 throughput was 1.554 [0.823, 2.937] for GET and 1.132 [0.635, 2.018] for SET. Each command had worse CasketDB p99 in four pairs. The intervals do not establish a 10% lead. Do not pool these with the [local WSL2 runs](#paired-redis-7216-check): the cloud client used nine-byte keys, accepted either of two constant values for GET and restarted its random streams after warm-up.

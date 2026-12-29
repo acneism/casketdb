@@ -3,6 +3,7 @@ package resp
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -219,6 +220,32 @@ func BenchmarkReadPipeline16(b *testing.B) {
 					if args, err := r.ReadCommand(); err != nil || len(args) == 0 {
 						b.Fatalf("read: %q, %v", args, err)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestReadyChunkBoundaries(t *testing.T) {
+	var frames [16]string
+	for i := range frames {
+		frames[i] = fmt.Sprintf("*3\r\n$3\r\nSET\r\n$9\r\nk:%07d\r\n$3\r\nabc\r\n", i)
+	}
+	for _, size := range []int{1, 4, 16} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			var chunks []io.Reader
+			for group := range slices.Chunk(frames[:], size) {
+				chunks = append(chunks, strings.NewReader(strings.Join(group, "")))
+			}
+			r := NewReader(io.MultiReader(chunks...), 1<<20)
+			for i := range frames {
+				args, err := r.ReadCommand()
+				want := []string{"SET", fmt.Sprintf("k:%07d", i), "abc"}
+				if err != nil || !slices.Equal(toStrings(args), want) {
+					t.Fatalf("command %d: got %q, %v; want %q", i, args, err, want)
+				}
+				if got, more := r.Ready(), (i+1)%size != 0; got != more {
+					t.Fatalf("after command %d: Ready = %t, want %t", i, got, more)
 				}
 			}
 		})

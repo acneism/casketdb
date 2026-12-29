@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 type diffGen struct {
@@ -533,9 +532,6 @@ func TestDifferential(t *testing.T) {
 	seen := map[string]int{}
 	for i := range steps {
 		args := diffCommands[g.rng.IntN(len(diffCommands))](g)
-		for _, c := range []*testConn{a, b} {
-			_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
-		}
 		got, want := diffNormalize(args, a.do(args...)), diffNormalize(args, b.do(args...))
 		history = append(history, fmt.Sprintf("%d %q", i, args))
 		if reflect.DeepEqual(got, want) {
