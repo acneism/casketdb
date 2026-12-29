@@ -21,14 +21,11 @@ func getBenchValue(i int) [3]byte {
 	return [3]byte{byte(i), byte(i >> 8), byte(i >> 16)}
 }
 
-func BenchmarkServerGetWorkingSet(b *testing.B) {
-	if os.Getenv("CASKETDB_BENCH_GET") != "1" {
-		b.Skip("set CASKETDB_BENCH_GET=1 to load one million keys")
-	}
-	srv, db, addr := startServer(b, b.TempDir())
-	b.Cleanup(func() { stopServer(b, srv, db) })
+func seedBenchStrings(t testing.TB, db *bitcask.DB, count int) {
+	t.Helper()
 	keys := make([]string, 1000)
-	for first := 0; first < getKeyspace; first += len(keys) {
+	for first := 0; first < count; first += len(keys) {
+		keys = keys[:min(len(keys), count-first)]
 		for i := range keys {
 			keys[i] = getBenchKey(first + i)
 		}
@@ -39,12 +36,21 @@ func BenchmarkServerGetWorkingSet(b *testing.B) {
 			}
 			return nil
 		}); err != nil {
-			b.Fatal(err)
+			t.Fatal(err)
 		}
 	}
-	if n := db.Len(); n != getKeyspace {
-		b.Fatalf("loaded %d keys, want %d", n, getKeyspace)
+	if n := db.Len(); n != count {
+		t.Fatalf("loaded %d keys, want %d", n, count)
 	}
+}
+
+func BenchmarkServerGetWorkingSet(b *testing.B) {
+	if os.Getenv("CASKETDB_BENCH_GET") != "1" {
+		b.Skip("set CASKETDB_BENCH_GET=1 to load one million keys")
+	}
+	srv, db, addr := startServer(b, b.TempDir())
+	b.Cleanup(func() { stopServer(b, srv, db) })
+	seedBenchStrings(b, db, getKeyspace)
 	for _, size := range []int{64, 10_000, getKeyspace} {
 		for _, depth := range []int{1, 16, 64} {
 			b.Run(fmt.Sprintf("keys=%d/pipeline=%d", size, depth), func(b *testing.B) {

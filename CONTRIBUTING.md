@@ -100,6 +100,8 @@ After the nightly checks pass, the read-only `package` job cross-compiles [night
 
 ### Benchmarks
 
+Run benchmarks and performance profiles only on an approved Microsoft Azure VM. Start with [an A/A pilot](docs/benchmarks.md#methodology-notes) on that configuration before comparing builds. Local builds, correctness tests and analysis of saved results do not need the VM.
+
 Benchmarks live next to the code, for example:
 
 ```bash
@@ -114,6 +116,14 @@ For MSET, [choose the same working set](docs/benchmarks.md#mset-working-sets) on
 Use [BenchmarkAtomicPairs](docs/benchmarks.md#atomic-two-key-writes) for controlled same-log and cross-log writes. `BenchmarkCrossLogPairParallel` is a mixed workload. For [BenchmarkLInsert](docs/benchmarks.md#linsert-on-large-lists), use `-benchtime=64x` on both builds: successful operations grow the list.
 
 For [standalone GET](docs/benchmarks.md#standalone-get), set `CASKETDB_BENCH_GET=1` to enable `BenchmarkServerGetWorkingSet`. It loads a million keys once and varies the number of keys read and the pipeline depth. The usual `BenchmarkServerPipelinedGet` only reads 64 hot keys.
+
+For [standalone SET](docs/benchmarks.md#repeating-the-set-working-set-control), `CASKETDB_BENCH_SET=1` enables `BenchmarkServerSetWorkingSet`. Compare fixed command counts at both low and high concurrency. Check p95 and p99 as well as time per command, and keep `everysec` and `always` separate.
+
+Run `go run ./internal/server/testdata/settrace` from the module root to [check actual SET batch sizes and log fan-out](docs/benchmarks.md#actual-tcp-batch-sizes). Use ordinary builds without the trace to measure throughput.
+
+For a [mixed GET/SET recovery check](docs/benchmarks.md#mixed-getset-recovery), `TestMixedWorkingSetRecovery` runs a small case by default. Set `CASKETDB_TEST_MIXED=1` for 64 million commands and a full readback after a clean restart. Allow at least 2 GiB of temporary disk space.
+
+For a process crash rather than a clean restart, run `go test -count=1 -run '^TestStandaloneCrashRecovery$' ./cmd/casketdb`. The [test](cmd/casketdb/crash_test.go) kills only its own temporary servers after a write acknowledgement. It does not simulate a power cut.
 
 Fsync time varies a lot between runs. When you compare two builds, alternate their runs instead of running one after the other; see [benchmarks](docs/benchmarks.md#methodology-notes).
 

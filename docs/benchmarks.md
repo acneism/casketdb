@@ -2,6 +2,39 @@
 
 The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
+## Azure GET/SET A/A pilot
+
+**Saturation throughput was repeatable within this session; tail latency was less stable.** On 2026-12-29, 15:53:54–16:03:01 UTC, A and B were fresh processes of the **same** standalone `c0e835c` binary. This measures run-to-run variation, not a speedup. There was no Redis process or second build. Do not pool these samples with the WSL2 or CI runs.
+
+- Azure Sweden Central, burstable `Standard_B4s_v2`, 16 GiB, Intel Xeon Platinum 8370C, Ubuntu 24.04, kernel `7.0.0-1017-azure`. Four vCPUs: SMT siblings 0–1 for the server, 2–3 for the client, `GOMAXPROCS=2` each. The client shares its two logical CPUs with its fixed-rate scheduler. Go 1.27.5 linux/amd64, `CGO_ENABLED=0`, `-trimpath -buildvcs=false -pgo=off`.
+- Data on the ext4 OS disk, 30 GiB Standard SSD LRS, `ReadWrite` host caching, 500 IOPS and 100 MB/s provisioned. Across all 11 overlapping one-minute Azure Monitor buckets, remaining CPU credits ranged from 119.98 to 123.00. Peak minute averages: CPU 49.53%, disk IOPS 5% and bandwidth 18% of the respective limits. Guest iowait was 0.65%, steal 0%, with no increase in reported cgroup throttling. Minute averages cannot rule out short stalls.
+- Follow the [paired TCP protocol](#paired-redis-8122-check) with the above CPU split: 50 connections, depth 16, one million 10-byte keys, three-byte values, `everysec`, four logs, automatic merge off. Each trial starts empty, prefills, waits 1.2 s, then runs GET hits followed by SET overwrites, each with 10% warm-up. Time 1,600,000 replies per operation at saturation or 800,000 at [100,000 commands/s](#matched-load). Check all replies, command counts and cardinality; after a clean restart read back all keys against the write trace.
+- Eight blocks, each with a saturation pair and a fixed-rate pair. Saturation order was AB in odd blocks, BA in even ones; fixed-rate order was the opposite. Saturation came first in blocks 1, 2, 5 and 6. All **76.8 million timed replies** and **32 million restart reads** passed; no blocks were removed. This is not a power-loss test.
+
+Medians of 16 trials per row. Saturation latency starts at pipeline send; fixed-rate latency starts at scheduled release, including client lag and backlog. Fixed-rate throughput includes drain time and is not a capacity estimate.
+
+| Mode | Command | Completed/s | p50 ms | p95 ms | p99 ms | p99.9 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Saturation | GET | 942,115 | 0.783 | 1.644 | 2.239 | 5.065 |
+| Saturation | SET | 581,869 | 1.127 | 3.096 | 5.200 | 10.242 |
+| Fixed rate | GET | 100,001 | 0.133 | 0.421 | 1.672 | 3.107 |
+| Fixed rate | SET | 100,001 | 0.147 | 0.979 | 2.188 | 3.979 |
+
+Paired B/A ratios: geometric means with approximate two-sided 95% Student t intervals, `exp(mean(log(B/A)) ± 2.36462 × sd(log(B/A)) / √8)`. The unit of replication is one block, not one reply. Fixed-rate throughput ratios and bounds round to 1.0000.
+
+| Mode | Command | Throughput B/A [95%] | p95 B/A [95%] | p99 B/A [95%] |
+| --- | --- | ---: | ---: | ---: |
+| Saturation | GET | 0.9972 [0.9824, 1.0123] | 1.0123 [0.9861, 1.0392] | 1.0290 [0.9547, 1.1090] |
+| Saturation | SET | 1.0061 [0.9991, 1.0131] | 0.9932 [0.9801, 1.0064] | 0.9639 [0.9214, 1.0084] |
+| Fixed rate | GET | 1.0000 [1.0000, 1.0000] | 1.0282 [0.5699, 1.8551] | 0.9384 [0.7988, 1.1025] |
+| Fixed rate | SET | 1.0000 [1.0000, 1.0000] | 1.0020 [0.8506, 1.1803] | 1.0516 [0.9747, 1.1345] |
+
+Saturation throughput B/A ranged from 0.9731 to 1.0261 for GET and 0.9949 to 1.0188 for SET (sample log SD 0.0179 and 0.0083). At fixed rate, no pipeline started a full 8 ms period late, but median per-run p99 dispatch lag was 1.292 ms for GET and 1.549 ms for SET. GET p95 B/A ranged from 0.3672 to 2.8531. Do not attribute this variation to the server alone or subtract client percentiles from end-to-end percentiles.
+
+Use this 2+2 configuration for exploratory throughput checks, not to certify the 10% claim or size a release comparison. Repeat A/A with [four logical CPUs per side](#methodology-notes), preferably non-burstable, and check client lag before choosing the A/B sample size. The WSL2 CasketDB/Redis pairs are not a laptop A/A control.
+
+[All 64 trial summaries (CSV)](azure-aa-2026-12-29.csv) are in execution order. `sat` and `load` denote saturation and fixed rate. Use `count / seconds` for timed throughput, not the whole-second UTC windows. Latencies and `lag99_us` are in microseconds; `late_batches` counts starts at least 8 ms late. `writes` and `fsyncs` include warm-up. Restart reads are counted once, on the SET row.
+
 ## Pipelined writes on the release candidate
 
 Measured on 2026-12-27 under WSL2, Linux amd64. **Before** is `43dcfb7`. **After** is the working tree based on that commit with the [paged order index](adr/0015-paged-order-index.md), transaction and pipeline changes. Both used Go 1.27.5, `CGO_ENABLED=0`, four logs and `appendfsync everysec`. Redis 7.2.16 used jemalloc, AOF with `appendfsync everysec` and no RDB saves.
@@ -249,9 +282,215 @@ A separate baseline sweep varied 1, 4, 16 and 50 connections and depths 1, 4, 16
 
 On the million-key SET trace at depth 16, a separate block profile attributed 2.84 s to `lockShards`, mostly waiting after a failed try-lock, and 2.79 s to `waitWritten`. These are cumulative goroutine waits, not command latency. An experimental build used blocking acquisition in shard order for independent multi-shard writes below the wide-lock threshold. In eight alternating pairs per depth (50 clients, 80,000 warm-up, 400,000 timed SETs), throughput ratios were 1.045, 0.912 and 1.006 at depths 4, 16 and 64. All three intervals included 1. At depths 16 and 64 p99 increased in every pair, by factors of 1.235 and 1.776 respectively. **Rejected:** the existing retry policy stays in place.
 
+## GET and SET follow-up
+
+### P08 routing audit
+
+CDB-P08 studied the actual RC (`c0e835c`), not the unpublished baseline from [P07](#external-get-and-set-audit). Rechecking the 24 TCP rows, 40 engine diagnostics and 16 candidate rows confirmed its conclusions. In six alternating pairs on a cloud Xeon, CasketDB / Redis 7.2.16 throughput was 1.554 [0.823, 2.937] for GET and 1.132 [0.635, 2.018] for SET. Each command had worse CasketDB p99 in four pairs. The intervals do not establish a 10% lead. Do not pool these with the [local WSL2 runs](#paired-redis-7216-check): the cloud client used nine-byte keys, accepted either of two constant values for GET and restarted its random streams after warm-up.
+
+With 16 distinct shards per **engine** batch and disjoint worker shard sets, touching four logs instead of one gave 0.645× throughput and 2.380× logical writes. Spawning goroutines per batch to wait on independent logs reduced writes to 0.798× but also reduced throughput to 0.848× in this case. That candidate was rejected. These are not RESP latency measurements.
+
+#### Actual TCP batch sizes
+
+On 2026-12-29 a local Go test overlay instrumented the [SET working-set benchmark](#repeating-the-set-working-set-control) under WSL2. Three runs per depth, each with 50 connections, one million keys, 400,000 checked SETs after warm-up, four logs and `everysec`. The probe counted `runBatch` widths (including singletons), distinct locked shards at callback entry and actual log wait points after `db.update`. It checked command and batch totals, per-log reservations against drained queue entries, and logical writes against the change in `DB.Stats().Writes`. No keys or payloads were recorded.
+
+| Depth | Batches | Touching 1 / 2 / 3 / 4 logs | Mean shards | Writes/SET | Acquire / hold / await µs per batch |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 1,200,000 | 1,200,000 / 0 / 0 / 0 | 1.000 | 0.96359 | 0.62 / 3.98 / 6.14 |
+| 4 | 300,000 | 4,650 / 97,608 / 169,527 / 28,215 | 3.994 | 0.54769 | 1.95 / 11.34 / 25.33 |
+| 16 | 75,000 | 0 / 6 / 2,793 / 72,201 | 15.885 | 0.17464 | 66.77 / 36.25 / 67.59 |
+| 64 | 18,750 | 0 / 0 / 0 / 18,750 | 62.066 | 0.06033 | 9,102.58 / 162.85 / 35.58 |
+
+Batch counts are pooled. Writes/SET and phase times are medians of run averages. Acquire includes transaction setup and shard selection; hold spans callback entry to return from `db.update`, including commit and release; await is the subsequent `db.await` time. These are instrumented elapsed times, **not** pure lock wait times, client percentiles or an A/B comparison.
+
+All measured batches in these runs matched the requested depth; this is not guaranteed by TCP. At depth 16, 96.27% touched all four logs, but only 66,708 of 75,000 locked 16 distinct shards. A separate 4,097-command race check at depth 16 observed 250 full batches, 47 pairs and three singletons. The depth-64 result also shows why reducing post-release wait alone need not resolve contention.
+
+To repeat the probe, run the [overlay driver](../internal/server/testdata/settrace/main.go) from the module root. It starts only the 50-client `everysec` SET benchmark at depths 1, 4, 16 and 64 with `-cpu=4`. It rewrites **temporary copies** for `go test -overlay`, not the checkout. The [counters](../internal/server/testdata/settrace/bitcask/probe.go) are absent from regular builds. Do not compare instrumented timings with uninstrumented throughput.
+
+```bash
+go run ./internal/server/testdata/settrace
+go run ./internal/server/testdata/settrace -race -n 4097
+```
+
+For the table, repeat the first command three times. Use the `DIAG` records with `n=400000`, not one-command benchmark calibration. `width`, `shards` and `fan` are histograms, `parts` and `writes` are counts by log, `wr_op` is logical writes per SET, and `acq`, `hold`, `await` are µs per batch. The second command exercises short final pipelines on a race-enabled toolchain. A separate check of the driver reproduced 24,067 four-log batches out of 25,000 at depth 16; it is not a fourth observation in the table.
+
+#### One drain worker per log
+
+A separate local build woke one long-lived worker per log after an independent multi-log reservation. A single-slot notification coalesced wakeups; the existing queue, writer election, sequence checks and caller's `await` remained in use. No change to atomic commit markers or `always` acknowledgement. Neither build used the trace overlay during timing.
+
+Eight alternating pairs per case used the [separate-process snapshot protocol](#paired-tcp-measurements), with case order balanced over blocks. Warm-up was 10% except 16,000 commands for `always`. All 44.8 million timed replies were checked. Ratios below are worker build / unchanged RC, geometric means with approximate 95% paired log-ratio intervals. Neither build was Redis.
+
+| Clients × depth | Policy | SETs/process | Throughput [95%] | p95 | p99 [95%] | Logical writes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50 × 16 | everysec | 1,600,000 | 0.9886 [0.8856, 1.1036] | 1.0092 | 1.0252 [0.8970, 1.1716] | 1.0091 |
+| 4 × 16 | everysec | 320,000 | 1.0141 [0.9390, 1.0952] | 0.9902 | 0.9939 [0.8798, 1.1228] | 1.0416 |
+| 50 × 64 | everysec | 800,000 | 1.0935 [1.0083, 1.1860] | 0.9187 | 0.9106 [0.7908, 1.0484] | 1.0071 |
+| 50 × 16 | always | 80,000 | 0.9908 [0.9129, 1.0753] | 1.0680 | 1.0775 [0.7576, 1.5326] | 1.0740 |
+
+**Not adopted.** The exploratory throughput improvement at depth 64 did not carry over to depth 16. None of the p99 intervals excluded 1. No journal routing, writer scheduling or durability changes were made to the RC.
+
+#### GET server footprint
+
+The [single-client benchmark](#repeating-the-working-set-control) ran all nine combinations of 64, 10,000 and one million active keys at depths 1, 16 and 64. The figures below come from **separate server-only runs** of the RC using the [snapshot protocol](#paired-tcp-measurements), 50 clients, depth 16, 80,000 warm-up and 800,000 checked GETs. Every database contained one million keys. Only the sampled subset changed.
+
+| Active keys | Allocated B/GET | Allocations/GET | Server RSS after, MiB |
+| ---: | ---: | ---: | ---: |
+| 64 | 93.32 | 3.001 | 216.06 |
+| 10,000 | 93.34 | 3.001 | 216.44 |
+| 1,000,000 | 93.33 | 3.001 | 220.70 |
+
+One memory run per row. RSS is the whole process (`/proc/PID/smaps_rollup`), not the live Go heap or the size of the active keys. No storage writes were recorded. In a separate one-million-key CPU profile (5.56 sampled CPU seconds), `DB.GetString` accounted for 34.35% cumulatively, including `readStored` at 29.14% and the `s.m[key]` line at 0.93 s (16.7%). Writer flush accounted for 34.17%. Nested samples must not be added together. This WSL2 guest exposed no hardware cache-miss counters; these samples cannot establish LLC misses or justify changing the map layout.
+
+### Redis 8 thread screening
+
+Before the RC comparison, the screen ran three configurations in all six orders, once each: Redis 7.2.16 with one I/O thread and Redis 8.12.2 with one and three I/O threads. This screening used the [longer 50-client protocol](#paired-redis-7216-check) below, including the four-CPU server budget, 16-command pipelines and `everysec`. All used jemalloc 5.3.0. Redis 8 was built from `redis-full-8.12.2.tar.gz` (SHA-256 `29541480b7c953f555e18f0405fa3444a4df60e0140fcbfb7064d151b528d29a`). All 57.6 million timed replies and 18 million post-restart reads passed.
+
+| Redis / I/O threads | Median GET/s | Median SET/s |
+| --- | ---: | ---: |
+| 7.2.16 / 1 | 336,776 | 212,664 |
+| 8.12.2 / 1 | 403,164 | 217,550 |
+| 8.12.2 / 3 | 582,659 | 327,760 |
+
+Three threads beat one in **all six Redis 8 pairs** for each command. Geometric throughput ratios (3 / 1) were 1.4195 [1.3384, 1.5055] for GET and 1.4927 [1.4162, 1.5733] for SET; p99 ratios were 0.7344 and 0.5213. `INFO` confirmed threaded reads and writes. **Redis 8.12.2 with three I/O threads** was fixed as the reference before the next series. Screening rows are not RC comparisons.
+
+### Paired Redis 8.12.2 check
+
+**Neither command established a 10% lead.** On 2026-12-29 the uninstrumented standalone RC (`c0e835c`) and the fixed Redis 8 reference ran in eight new blocks on WSL2. Each block contained a saturation pair and a fixed-rate pair, with fresh processes and directories for each. Server order alternated within each series, opposite between series. The first series in a block switched every two blocks. No blocks were discarded, and neither the screening nor the [Redis 7.2.16 comparison](#paired-redis-7216-check) is pooled here.
+
+Use the same deterministic traces, process affinity (server 0–3, client 4–7), prefill and restart checks as the [Redis 7.2.16 protocol](#paired-redis-7216-check): 50 connections, depth 16, one million 10-byte keys, 3-byte values, four CasketDB logs, `everysec` on both sides, no automatic merge or AOF rewrite. Run GET hits then SET overwrites in the same process, warming up each operation with 10% of its timed count. All **76.8 million** timed replies and **32 million** reads after clean restart were checked. Matching sync settings does not demonstrate equal power-loss behavior.
+
+Each pair of numbers separated by `/` below lists CasketDB first and Redis second, using medians across runs. Ratios are geometric means of **within-block CasketDB / Redis** ratios, not quotients of those medians. Brackets are approximate two-sided 95% Student t intervals on log ratios with seven degrees of freedom. For each command, the separate one-sided 95% lower bound is `exp(mean(log ratio) − 1.89458 × sd(log ratio) / √8)`. Both throughput bounds must exceed 1.10, with acceptable matched-load latency and the [release gates](release.md#release-gates) met, before claiming a lead.
+
+#### Saturation
+
+Closed loop, 1,600,000 timed commands per operation per server. Latency starts when the client sends a pipeline.
+
+| Command | Completed/s | Throughput ratio [95%] | Lower bound | p95 ms | p99 ms | p99 ratio [95%] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET | 651,522 / 597,905 | 0.9983 [0.8748, 1.1392] | 0.8981 | 2.746 / 1.957 | 4.355 / 2.369 | 1.8378 [1.6078, 2.1007] |
+| SET | 375,885 / 330,840 | 1.0819 [0.8960, 1.3064] | 0.9302 | 5.553 / 3.198 | 9.010 / 3.798 | 2.2852 [1.7944, 2.9103] |
+
+CasketDB had higher throughput in four GET and five SET pairs, but higher p95 and p99 in **all eight** for both commands. The sample standard deviations of the paired log throughput ratios were 0.1579 and 0.2255. Plan replication from a pilot on the target host, not from the number of replies on this laptop.
+
+#### Matched load
+
+Offer 100,000 commands/s for eight seconds per operation (800,000 replies). A separate Go client schedules one 16-command pipeline every 160 µs, round-robin across 50 connections, using a common monotonic start. Each connection has one pipeline in flight at a time and an 8 ms period. Its queue can hold the entire run. Late batches keep their scheduled time, without dropping work or delaying the other queues. Measure from **scheduled release** to each reply, including client lateness and backlog. Completed rates include final drain time; they are not capacity estimates.
+
+| Command | Completed/s | p95 ms | p95 ratio [95%] | p99 ms | p99 ratio [95%] |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET | 99,997 / 99,996 | 0.699 / 0.774 | 0.8546 [0.6874, 1.0625] | 1.473 / 2.278 | 0.7761 [0.5631, 1.0696] |
+| SET | 99,995 / 99,995 | 0.965 / 1.224 | 0.6395 [0.3633, 1.1256] | 2.922 / 3.263 | 0.7191 [0.3324, 1.5557] |
+
+The client started no GET batches a full period late. For SET, 39 / 724 of 400,000 batches per server started at least 8 ms late. All were counted. The median p95 and p99 were lower for CasketDB at this load, but all four intervals include 1. This does not demonstrate lower or non-regressing tail latency.
+
+### P08 recommendation status
+
+As of 2026-12-29, **four of five** recommendations in P08 §6 are complete for the local RC. The target-host comparison is partial. This counts work performed, not accepted optimizations or release approvals.
+
+| Recommendation | Status | Evidence and remaining limits |
+| --- | --- | --- |
+| 1. Measure real TCP batches | Done locally | [Opt-in trace](#actual-tcp-batch-sizes) verified widths, shards, log fan-out, writes and phase times, including short batches. No probe in final timings. |
+| 2. Test a bounded worker per log | Done locally | [Eight pairs per case](#one-drain-worker-per-log). No consistent benefit; keep the RC algorithm. Neither experimental scheduler was merged. |
+| 3. Check recovery and replication | Done locally on the RC | All seven named regressions, concurrent log failure, sync transitions, duplicate order, merge/reopen, process kills, [mixed traffic](#mixed-getset-recovery), race and [three ten-minute fault scenarios](release.md#local-getset-checks--2026-12-29). This is not validation of a rejected patch or a physical power-loss test. |
+| 4. Separate GET locality and pipeline depth | Done where supported | [Nine combinations and server profiles](#get-server-footprint), including RSS. Hardware counters unavailable. |
+| 5. Select Redis 8 and test the release claim | Partial | [Screened 1 vs 3 threads](#redis-8-thread-screening), then [compared saturation and fixed load](#paired-redis-8122-check) separately. Neither throughput bound passed. The [Azure A/A pilot](#azure-getset-aa-pilot) tested only the RC on 2+2 vCPUs. Repeat A/A and then the comparison on the 4+4 target with matched durability, latency criteria and full [release checks](release.md#release-gates). |
+
 ### External GET and SET audit
 
-The external CDB-P07 audit used its author's unpublished P06 direct-read patch on `671f32d` as the baseline, **not** the release branch or the implementation measured above. Recomputing its eight blocks gave baseline / Redis 7.2.16 throughput ratios of 0.997 [0.889, 1.118] for GET and 0.734 [0.657, 0.820] for SET; p99 ratios were 1.977 and 2.140. The specialized SET batch and mixed-profile PGO builds gave SET ratios of 1.004 and 1.002 against that baseline. On six further blocks starting from identical files, neither candidate's GET or SET interval excluded 1. Neither change was adopted. The audit and the local controls do not establish a 10% lead over Redis.
+The external CDB-P07 audit used its author's unpublished P06 direct-read patch on `671f32d` as the baseline, **not** the release branch or the implementation measured above. Recomputing its eight blocks gave baseline / Redis 7.2.16 throughput ratios of 0.997 [0.889, 1.118] for GET and 0.734 [0.657, 0.820] for SET; p99 ratios were 1.977 and 2.140. The specialized SET batch and mixed-profile PGO builds gave SET ratios of 1.004 and 1.002 against that baseline. On six further blocks starting from identical files, neither candidate's GET or SET interval excluded 1. Neither change was adopted. These results do not establish a 10% lead over Redis.
+
+Both datasets in CDB-P07 were checked separately: 64 rows in the eight original blocks (25.6 million timed replies) and 36 in the six snapshot blocks (14.4 million). Order, coverage, counts, hit/OK totals and latency ordering matched; no missing or duplicate runs. The SET p99 ratio from the raw rows is 2.14047, not 2.141 when rounded to three decimals. Redis was **not** in the snapshot control. These are checks of the report, not reruns of its binaries.
+
+### P07 recommendation status
+
+Section 6 of the external audit makes five recommendations. As of 2026-12-29, two decisions are complete and three experiments are partial. The audit's 14 completed blocks are not 14 release checks.
+
+| Recommendation | Status | Evidence and outstanding work |
+| --- | --- | --- |
+| 1. Retain direct GET | Done | [Standalone reads](#standalone-get) landed in `2c4b843`; EXEC, scripts and replicated reads retain their original paths. |
+| 2. Keep the plain SET shortcut and mixed-profile PGO out of the RC | Done | Neither candidate established a consistent gain. The release write path is unchanged. |
+| 3. Separate GET locality from pipeline depth | Partial | [Three working sets × three depths](#repeating-the-working-set-control), fixed-snapshot TCP controls and [server profiles](#get-server-footprint). P07 also calls for hardware cache-miss counters on physical hardware; unavailable in this WSL2 guest. |
+| 4. Measure SET contention and log routing | Partial | [48/48 routing cases](#set-routing-and-lock-contention) with `everysec`, three `always` controls, [TCP fan-out](#actual-tcp-batch-sizes) and a separate ordered-lock comparison. Keep adaptive locking. Repeat both sync policies on a physical SSD. |
+| 5. Repeat on target hardware and check mixed traffic | Partial | Separate [Redis 7.2.16](#paired-redis-7216-check) and [8.12.2](#paired-redis-8122-check) runs and a [longer mixed test](#mixed-getset-recovery) on WSL2. The [Azure pilot](#azure-getset-aa-pilot) ran GET then SET, not mixed traffic. Repeat on the target host. Standalone results do not describe Raft. |
+
+### Paired Redis 7.2.16 check
+
+**Higher throughput at 50 connections, lower at four; higher p99 at both.** On 2026-12-29 the standalone server at `c0e835c` was compared with Redis 7.2.16 (jemalloc 5.3.0, one I/O thread). This is a new comparison, not the P07 baseline, the [group commit experiment](#set-group-commit-experiments) or the earlier `redis-benchmark` workload.
+
+Each row summarizes eight pairs of fresh processes. Rates are medians of completed commands/s. Ratios are geometric means of **CasketDB / Redis within pairs**, with approximate 95% Student t intervals on log ratios. Higher throughput is better; **lower** latency ratios are better. The intervals are conditional on this host and these builds, without a multiple-comparison adjustment.
+
+| Command | Clients | Timed per process | CasketDB/s | Redis/s | Throughput ratio [95%] | p50 ratio | p95 ratio | p99 ratio [95%] |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET | 50 | 400,000 | 608,374 | 447,785 | 1.3808 [1.2672, 1.5045] | 0.6280 | 1.0355 | 1.2040 [1.0546, 1.3745] |
+| SET | 50 | 400,000 | 412,366 | 302,079 | 1.3244 [1.1941, 1.4688] | 0.6138 | 1.2091 | 1.5236 [1.3624, 1.7038] |
+| GET | 4 | 1,600,000 | 146,602 | 210,902 | 0.6827 [0.6541, 0.7126] | 1.4764 | 1.3885 | 1.4037 [1.2230, 1.6111] |
+| SET | 4 | 1,600,000 | 128,506 | 180,437 | 0.7073 [0.6827, 0.7328] | 1.4107 | 1.4021 | 1.3877 [1.2711, 1.5149] |
+| GET | 50 | 1,600,000 | 623,598 | 452,552 | 1.4145 [1.3117, 1.5253] | 0.6289 | 1.0073 | 1.1789 [1.0997, 1.2638] |
+| SET | 50 | 1,600,000 | 368,818 | 306,706 | 1.2122 [1.1731, 1.2527] | 0.6875 | 1.2806 | 1.7161 [1.5813, 1.8623] |
+
+Some short SET windows lasted less than a second, so the longer series is a separate check, not pooled with the first. At 50 clients in the longer series, median p99 was 3.94 vs 3.33 ms for GET and 8.75 vs 5.07 ms for SET. Both throughput intervals cleared 1.10 at 50 clients, but **neither command did at four**. This does not establish a general 10% lead or a tail-latency improvement.
+
+Protocol for this local control:
+
+- Ryzen 5 3500U, Linux amd64 under WSL2, virtual disk, Go 1.27.5. CasketDB built with `CGO_ENABLED=0`, `-buildvcs=false -pgo=off`, four logs, automatic merge off. Both servers used `everysec`; Redis used AOF without automatic rewrite or periodic RDB saves. Loopback TCP; logical CPUs 0–3 for the server, 4–7 for the same separate Go client, `GOMAXPROCS=4`. No profiler during timing.
+- Start with empty directories. Alternate server order between pairs. In the longer series, alternate which client count runs first every two pairs. At the specified concurrency, prefill exactly one million keys, verify `DBSIZE` and wait 1.2 s. Run GET hits, then SET overwrites. Each operation has its own warm-up: 80,000 for the shorter series, 160,000 for the longer one. SET follows GET in the same process, not an isolated write test.
+- For zero-based client `k` and request `i`, prefill with index `i × clients + k`. For each operation restart `rand/v2.NewPCG(71, 100+k)` and draw indices uniformly from `[0, 1000000)`, continuing after warm-up. Map each index to `(61403 × index + 421) mod 1000000`. Use [10-byte keys and three-byte values](../internal/server/get_bench_test.go); overwrite with the bitwise complement. Check every GET byte and SET acknowledgement. Use closed-loop pipelines of 16; measure latency from pipeline send to each reply, not under a fixed arrival rate.
+- Check command counts and cardinality outside timing. Stop cleanly, reopen the same directory and verify **all** values, including untouched keys, against the SET trace. All 24 pairs completed: 115.2 million timed replies plus 48 million post-restart reads across both servers. This does not test abrupt failure or power loss.
+
+### Mixed GET/SET recovery
+
+[TestMixedWorkingSetRecovery](../internal/server/mixed_working_set_test.go) checks visibility across TCP connections and persistence across a **clean** restart. Each pass reads the previous version of every key and overwrites it with a new three-byte value. Clients alternate GET and SET pipelines of up to 16 commands. A key has one writer per pass; after all replies arrive, responsibility moves to another connection. This makes stale reads detectable without guessing the order of competing writers. The test checks reply bytes, command counts, cardinality and every final value after reopening.
+
+The default test uses 1,000 keys, eight clients and three passes, including short final pipelines. For the longer standalone check, allow at least 2 GiB of temporary disk space:
+
+```bash
+CASKETDB_TEST_MIXED=1 go test -run '^TestMixedWorkingSetRecovery$' -count=1 -cpu=4 -timeout=20m ./internal/server
+```
+
+The longer run passed on Linux amd64 under WSL2 on 2026-12-29: 50 connections, 32 passes over one million prefilled keys, 32 million GETs and 32 million SETs, then one million values checked after reopening. The workload uses `everysec` with automatic merge disabled. The client keeps only one batch of each command per connection. This is an in-process correctness check, not a throughput comparison, a crash test or a Raft test.
+
+## Standalone SET
+
+### Repeating the SET working-set control
+
+[BenchmarkServerSetWorkingSet](../internal/server/set_bench_test.go) measures checked TCP writes to one million **existing** keys. For an older baseline that already has `DB.GetString`, copy both `get_bench_test.go` and `set_bench_test.go` into the same package. Use the same iteration count on both builds and alternate their order. For example:
+
+```bash
+CASKETDB_BENCH_SET=1 go test -run '^$' -bench '^BenchmarkServerSetWorkingSet$/^everysec$/^clients=(8|50)$/^pipeline=16$' -benchtime=1600000x -benchmem -cpu=4 ./internal/server
+CASKETDB_BENCH_SET=1 go test -run '^$' -bench '^BenchmarkServerSetWorkingSet$/^always$' -benchtime=80000x -benchmem -cpu=4 ./internal/server
+```
+
+Use `-bench '^BenchmarkServerSetWorkingSet$'` for all nine cases. With `everysec`, vary connections (1, 8, 16, 50) at depth 16 or depth (1, 4, 8, 16, 64) at 50 connections. `always` is a separate durability control at 50 connections and depth 16. The original `BenchmarkServerPipelinedSet` still writes 64 hot keys with `SyncNo`.
+
+Each case opens a fresh copy of the same closed four-log database with automatic merge off. Keys are 10 bytes. Each writer replaces the original 3-byte value with its bitwise complement, so the expected value for a key is independent of writer order. Each connection has a deterministic trace and warms up with 10% of its share rounded down to whole pipelines (at least one). The clients start timed work together. One operation is one checked `+OK`, not one pipeline. The test splits the requested count across at most that many clients and includes partial final pipelines. Use counts divisible by clients × depth for full pipelines.
+
+`p95-ms` and `p99-ms` are nearest-rank percentiles across timed replies, from sending a pipeline to reading each reply. On Windows, clock resolution can give zero for a short pipeline; use Linux for latency comparisons. `ns/op` measures elapsed time divided by completed commands, **not** individual latency. `writes/op` and `fsyncs/op` use changes in Bitcask counters, not physical device operations. Short `everysec` runs may see no fsync. The test checks the command count, key count, live bytes and final values of all touched keys. Trace preparation, warm-up, verification and sorting are outside the timer. Requests and latency samples use memory proportional to the iteration count. This test uses the server's manual clock for expiry and shares one process and CPU budget with its clients; it is not the separate-process experiment below.
+
+### SET group commit experiments
+
+**No change to the release write path.** On 2026-12-29, local experiments compared [c0e835c](https://github.com/acneism/casketdb/commit/c0e835c47bd7f1f69ac6a33a3a93400a5a52e477) with isolated builds using the [paired TCP setup](#paired-tcp-measurements): Go 1.27.5, WSL2, four logs, one million keys, separate client and server processes on disjoint logical CPUs. Each trial reopened a byte-checked copy of the same stopped database. All replies were checked. Ratios are geometric means of candidate/base within alternating pairs, with approximate 95% t intervals on log ratios. Higher throughput and lower latency are better. These exploratory intervals are not adjusted for trying multiple variants. **Neither build was Redis.**
+
+The most promising variant counted active independent batches with at least twice as many input keys as logs. When their count exceeded `GOMAXPROCS` at open, a batch spanning multiple logs called `runtime.Gosched()` once after releasing the shards, before waiting for the writes. This gave other writers a chance to join a group commit. It did not bypass write completion, fsync or two-phase commit.
+
+| Workload, clients × depth | Timed commands per process | Pairs | Throughput ratio [95%] | p95 ratio | p99 ratio [95%] |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SET 50 × 16 | 1,600,000 | 12 | 1.1496 [1.0995, 1.2019] | 0.8022 | 0.8099 [0.7665, 0.8558] |
+| SET 50 × 16, repeat | 1,600,000 | 16 | 1.0979 [1.0533, 1.1445] | 0.8491 | 0.8316 [0.7840, 0.8821] |
+| SET 8 × 16 | 320,000 | 12 | 0.9764 [0.9647, 0.9881] | 1.0220 | 1.0225 [0.9750, 1.0724] |
+| SET 8 × 16, longer | 640,000 | 20 | 0.9835 [0.9739, 0.9933] | 1.0142 | 1.0123 [0.9919, 1.0331] |
+| SET 1 × 16 | 160,000 | 12 | 0.9908 [0.9756, 1.0063] | 1.0107 | 1.0139 [0.9755, 1.0537] |
+| SET 50 × 4 | 800,000 | 20 | 0.9802 [0.9298, 1.0333] | 1.0181 | 1.0134 [0.9408, 1.0915] |
+| SET 50 × 64 | 800,000 | 8 | 1.3557 [1.3125, 1.4003] | 0.6952 | 0.6893 [0.6431, 0.7389] |
+| SET 50 × 16, `always` | 80,000 | 12 | 1.0057 [0.9772, 1.0350] | 0.9918 | 0.9523 [0.7697, 1.1782] |
+| GET 50 × 16 | 1,600,000 | 16 | 1.0116 [0.9870, 1.0367] | 0.9818 | 0.9674 [0.9076, 1.0311] |
+| 50/50 GET and SET 50 × 16 | 3,200,000 | 8 | 1.0430 [1.0153, 1.0715] | 0.9379 | 0.9291 [0.8736, 0.9881] |
+
+Unless marked `always`, these runs used `everysec`. Warm-up was 10% of the timed count, except 16,000 commands for `always` and 160,000 for mixed traffic. Mixed pipelines rewrote the original values to make every GET verifiable. In the repeat at 50 clients, median SET p99 fell from 8.22 to 6.97 ms and logical writes fell by about 60%. But at eight clients throughput fell in **30 of 32 pairs** across two series. The first eight-client p95 ratio was 1.0220 [1.0010, 1.0435]; neither eight-client series established a p99 increase. With `always`, fewer writes did not establish an improvement in either throughput or p99. The single high-load result would have missed the trade-off.
+
+Other rejected variants:
+
+- Yielding for every independent multi-log batch raised single-client p99 in all six pairs (ratio 1.1621). Counting all active multi-key pipelines without the size guard raised p99 at depth 4 in 18 of 20 pairs (1.0875). Counting only multi-log waiters and yielding when they outnumbered logs raised it in all eight pairs (1.1257). Sorting waits by log id did not reduce writes in a four-pair pilot. Yielding only after a shard try-lock failed gave a throughput ratio of 0.9938 [0.9629, 1.0257] at 50 × 16.
+- At 50 × 16, looking up pending values in the write queue instead of the overlay maps increased logical writes by 11.7% without a clear speedup (1.0085 [0.8772, 1.1594]). Storing batch descriptors by value reduced allocated bytes per SET from 452.6 to 432.9 in separate server profiles, but throughput improved in only five of 12 pairs (1.0423 [0.9756, 1.1135]). Allocation rate is not live memory or client latency.
 
 ## Single-key PFCOUNT
 
@@ -419,6 +658,8 @@ v0.9 cut allocations per command, test client included: SET 10 → 6, GET 12 →
 
 ## Comparing two builds in CI
 
+The following describes the historical shared-runner workflow. For new measurements, use an approved [Azure benchmark VM](#methodology-notes) instead.
+
 The [Benchmarks workflow](../.github/workflows/bench.yml) compares **two CasketDB builds**, not CasketDB and Redis. It benchmarks `bitcask`, `replica` and `server` on one runner for ten rounds by default, alternating which build runs first. Pass a commit, tag or branch as `base`. Identical commits are labeled **A/A**: use them to estimate noise, not speedup.
 
 ```bash
@@ -428,7 +669,7 @@ gh workflow run bench.yml --ref my-branch -f base=v0.11.1 -f bench=BenchmarkServ
 
 The summary and the `benchmarks` artifact identify both resolved commits, Go versions, the pinned `benchstat` version, filter and round count. The artifact contains `metadata.txt`, `base.txt`, `head.txt` and `benchstat.txt`. Each reported benchmark must have one sample per round on its side, and at least one benchmark must match by package and name across both builds. If these checks fail or `benchstat` fails or produces no output, the workflow stops before writing the summary.
 
-A full run takes about an hour. Short runs can check the workflow but cannot establish a speedup. Review sample counts, confidence intervals and significance in `benchstat`, and confirm surprising changes locally. Shared runners are noisy; do not compare numbers across runs.
+A full run takes about an hour. Short runs can check the workflow but cannot establish a speedup. Review sample counts, confidence intervals and significance in `benchstat`, and confirm surprising changes on the benchmark VM. Shared runners are noisy; do not compare numbers across runs.
 
 ### Pipeline benchmark control
 
@@ -453,6 +694,10 @@ cmp benchstat.txt replay.txt
 
 ## Methodology notes
 
+Run new CasketDB benchmarks and performance profiles only on an approved Microsoft Azure VM. Keep the historical WSL2 and hosted CI results separate. Moving to a VM removes laptop contention but does not guarantee less noise; see the [first Azure A/A pilot](#azure-getset-aa-pilot).
+
+- Prefer a non-burstable Linux VM. Record region, VM size, CPU model and topology, kernel, disk SKU, host caching and any CPU or disk throttling. For the [GET/SET comparison](#paired-redis-8122-check), reserve four logical CPUs each for the server and client, keeping SMT siblings on the same side. Use the same storage and affinity for both servers.
+- Start with an A/A pilot: alternate fresh processes of the same binary under the intended workload. Report paired throughput and p95/p99 variation before fixing the number of A/B pairs. Keep every block, including noisy ones. Do not pool across VM sizes, host changes or storage configurations.
 - Count replies, not batches sent. The Go pipelined server benchmarks send only the requested part of the final 64-command buffer, including each parallel worker's tail. After reading the replies, they check the server's processed-command count against `b.N` outside the timed loop, excluding GET warm-up. CI exercises 1, 65 and 129 commands at `-cpu=1,4` under the race detector. A benchmark iteration there is one command; in `BenchmarkWriteBatch16` it is a batch of 16 commands.
 - For a release comparison, record both commit IDs, Go and Redis versions, allocator, CPU and thread counts, payload, key space, initial cardinality, clients and pipeline depth. Match persistence policies; keep Redis without persistence separate. Measure hot and distributed keys separately, alternate builds and keep the raw runs. Report completed commands/s and p50, p95, p99 and p99.9 where available. Historical runs cannot supply unrecorded percentiles.
 - Fsync time on this machine is bimodal on Windows and varies by 10–30% between runs. Compare two builds with interleaved runs, never runs taken hours apart.

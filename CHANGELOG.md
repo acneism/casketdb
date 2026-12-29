@@ -13,6 +13,10 @@ The server reports `1.0.0-rc.1` to distinguish this candidate from v0.15. This i
 
 ### Added
 
+- A [standalone crash test](cmd/casketdb/crash_test.go) checks acknowledged pipelined SETs and a four-log MSET after forced termination with `everysec` and `always`.
+- [Multi-log regression tests](internal/bitcask/multilog_test.go) cover independent writes during an I/O failure and switching to `always` before acknowledgement.
+- A [mixed GET/SET test](docs/benchmarks.md#mixed-getset-recovery) checks acknowledged writes from other connections and verifies every value after restart. Its optional long run exercises 64 million commands.
+- An opt-in [TCP SET benchmark](docs/benchmarks.md#repeating-the-set-working-set-control) checks overwrites of a million-key database and reports p95, p99, writes and fsyncs at different client counts and pipeline depths. A [test-only trace](docs/benchmarks.md#actual-tcp-batch-sizes) measures actual batch widths, shard counts and journal fan-out.
 - [Atomic two-key benchmarks](docs/benchmarks.md#atomic-two-key-writes) isolate same-log and cross-log transactions under `no` and `always`. The historical pair benchmark still measures a mix of routes.
 - [MSET benchmarks](docs/benchmarks.md#mset-working-sets) for hot and distributed keys, including updates to a prefilled million-key database, and [staging benchmarks](docs/benchmarks.md#staging-string-keys) for distinct and repeated keys.
 - [Nightly builds](docs/release.md#nightly-builds) for Windows, Linux and macOS on amd64 and arm64. The workflow publishes a pre-release with SHA-256 checksums after nightly and push CI checks pass for a new `main` revision.

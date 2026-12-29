@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func multiOptions(logs int) Options {
@@ -145,6 +146,101 @@ func TestIndependentPartsWriteNoCommitRecords(t *testing.T) {
 	}
 	expect(t, db, a, "new")
 	expect(t, db, b, "new")
+}
+
+func TestIndependentLogFailureDuringWrite(t *testing.T) {
+	dir, opts := t.TempDir(), multiOptions(2)
+	db := openCleanup(t, dir, opts)
+	a, b := keyInLog(2, 0, "a"), keyInLog(2, 1, "b")
+	putPair(t, db, a, "before", b, "before")
+	bad := db.groups[1]
+	if err := bad.active.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the failing log at writer election. The unrelated SET must be
+	// able to commit after the independent batch releases its shards.
+	bad.wmu.Lock()
+	started := make(chan struct{})
+	batch := make(chan error, 1)
+	go func() {
+		batch <- db.Update(Keys(a, b).Independent(), func(tx *Tx) error {
+			tx.Put(a, []byte("first"), 0)
+			tx.Put(b, []byte("broken"), 0)
+			close(started)
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case err := <-batch:
+		bad.wmu.Unlock()
+		t.Fatalf("batch returned before its callback: %v", err)
+	case <-time.After(5 * time.Second):
+		bad.wmu.Unlock()
+		t.Fatal("batch did not start")
+	}
+	other := make(chan error, 1)
+	go func() { other <- write(db, a, []byte("confirmed"), 0) }()
+	select {
+	case err := <-other:
+		bad.wmu.Unlock()
+		if err != nil {
+			t.Fatalf("healthy log: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		bad.wmu.Unlock()
+		t.Fatal("blocked log prevented an independent write")
+	}
+	var failure error
+	select {
+	case failure = <-batch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch did not report the failed log")
+	}
+	if failure == nil || !errors.Is(write(db, a, []byte("late"), 0), failure) ||
+		!errors.Is(db.Sync(), failure) || !errors.Is(db.Close(), failure) {
+		t.Fatalf("expected sticky independent write failure, got %v", failure)
+	}
+	db = openCleanup(t, dir, opts)
+	expect(t, db, a, "confirmed")
+	expect(t, db, b, "before")
+}
+
+func TestIndependentSyncTransition(t *testing.T) {
+	dir, opts := t.TempDir(), multiOptions(2)
+	db := openCleanup(t, dir, opts)
+	a, b := keyInLog(2, 0, "a"), keyInLog(2, 1, "b")
+	waits, err := db.update(Keys(a, b, a).Independent(), func(tx *Tx) error {
+		tx.Put(a, []byte("first"), 0)
+		tx.Put(b, []byte("other"), 0)
+		tx.Put(a, []byte("last"), 0)
+		return nil
+	})
+	if err != nil || len(waits) != 2 || waits[0].g == waits[1].g {
+		t.Fatalf("want two distinct wait points, got %v, %v", waits, err)
+	}
+	// The active policy at await, not the policy at reserve, governs the ACK.
+	db.SetSync(SyncAlways)
+	if err := db.await(waits); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range waits {
+		w.g.syncMu.Lock()
+		synced := w.g.synced
+		w.g.syncMu.Unlock()
+		if synced < w.seq {
+			t.Fatalf("log %d synced through %d, want at least %d", w.g.id, synced, w.seq)
+		}
+	}
+	db.SetSync(SyncEverySec)
+	if err := db.Merge(); err != nil {
+		t.Fatal(err)
+	}
+	mustClose(t, db)
+	db = openCleanup(t, dir, opts)
+	expect(t, db, a, "last")
+	expect(t, db, b, "other")
 }
 
 func TestCrossLogRollbackRemovesCreatedKeys(t *testing.T) {

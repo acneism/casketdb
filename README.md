@@ -111,6 +111,10 @@ Design and development:
 
 ## Performance
 
+Against [Redis 8.12.2 with three I/O threads](docs/benchmarks.md#paired-redis-8122-check), standalone CasketDB reached 1.00× GET and 1.08× SET throughput in eight local pairs (50 connections, pipeline depth 16, `everysec`). Neither result established a 10% lead. At saturation, CasketDB had higher p99 in every pair. At [100,000 commands/s](docs/benchmarks.md#matched-load), the p99 differences were inconclusive.
+
+In the [separate December 29 comparison](docs/benchmarks.md#paired-redis-7216-check) with Redis 7.2.16 (AOF `everysec`), standalone CasketDB had higher throughput at 50 connections but lower throughput at four. At pipeline depth 16, p99 latency was higher for both commands at both client counts. These WSL2 results are workload-specific.
+
 In the [December 27 write benchmarks](docs/benchmarks.md#pipelined-writes-on-the-release-candidate), all eight tested commands exceeded half the throughput of Redis 7.2.16 with AOF `everysec` in three local rounds. At pipeline depth 16 the median ratios ranged from 0.60× for `MSET` to 0.93× for `ZADD`. Compared with `43dcfb7`, `ZADD` throughput increased 1.96× and the reported p99 latency of `MSET` fell from 208 to 63 ms. The random set and sorted-set pop workloads include empty replies; [separate batch tests](docs/benchmarks.md#batches-without-empty-pops) measure successful pops only.
 
 In a [separate follow-up](docs/benchmarks.md#list-position-index), `LPUSH` fell to a median of 0.485× Redis. With the new list index it reached 0.836× and 0.746× in two completed rounds. These are local measurements, not a throughput guarantee.

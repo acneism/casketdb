@@ -12,6 +12,25 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## Local GET/SET checks — 2026-12-29
+
+Working tree based on `c0e835c`, with test and documentation changes only. Go 1.27.5 on Windows amd64 and Linux amd64 under WSL2. These are local checks, not a new CI run or a release certification.
+
+- Build, vet and full tests passed on Windows and Linux; Linux `-race` and Windows golangci-lint v2.14.0 passed. Linux coverage: Bitcask 87.8%, replica 88.9%, server 88.5%. The differential suite passed 50,000 commands for each of seeds 1, 97 and 1234 against a disposable Redis 7.2.16.
+- The [P08 routing checks](benchmarks.md#p08-routing-audit) include [independent log failure and sync-transition tests](../internal/bitcask/multilog_test.go). Each passed 50 runs on Windows and 50 under Linux `-race` (`-count=25 -cpu=1,4`). A failed journal must surface a sticky error without losing an acknowledged update to a healthy journal. Changing to `always` before await must cover both log sequences; repeated keys retain their last value after merge and reopen. The independent path is not an atomic transaction.
+- [TestStandaloneCrashRecovery](../cmd/casketdb/crash_test.go) passed all four cases three times on Windows and ten times with a Linux `-race` test harness driving the regular RC binary. It kills the child after the last ACK for either 16 pipelined SETs with repeated keys or one four-log MSET, under both `everysec` and `always`. Cardinality and binary values matched on reopen without `SAVE`. This kills a process, not the OS page cache. `TestDurableIndexNeverOverestimates` separately checks simulated loss of unsynced tails.
+- The [mixed GET/SET test](benchmarks.md#mixed-getset-recovery) passed with 64 million commands and full readback after clean restart on Linux. At 50 connections the RC beat [Redis 7.2.16](benchmarks.md#paired-redis-7216-check) on throughput but not p99. Against [Redis 8.12.2 with three I/O threads](benchmarks.md#paired-redis-8122-check), neither GET nor SET met the 10% throughput criterion. See [P07](benchmarks.md#p07-recommendation-status) and [P08](benchmarks.md#p08-recommendation-status) for remaining work.
+
+The three Linux fault scenarios ran ten minutes each with Raft fsync enabled. Porcupine accepted **15/15 epochs**. The harness recorded 2,622,893 completed operations and left 1,408 unknown outcomes open; it did not count them as successes. All six [nightly](../.github/workflows/nightly.yml) fuzz targets passed ten minutes each locally (one worker per target, 6,413,848 executions).
+
+| Scenario | Completed | Unknown | Faults or membership changes |
+| --- | ---: | ---: | --- |
+| Linearizable reads | 840,276 | 550 | 128 kills, 159 partitions, 70/88 leadership transfers completed |
+| Lease reads | 927,673 | 670 | 145 kills, 155 partitions, 53/82 leadership transfers completed |
+| Membership | 854,944 | 188 | 180 additions and 179 removals, none failed |
+
+These checks do not replace the [release gates](#release-gates), including hosted CI and nightly runs for the same revision, macOS, the container restart and upgrade/restore rehearsals.
+
 ## Hosted checks on 2c4b843 — 2026-12-28 UTC
 
 [CI run 52376359764](https://github.com/acneism/casketdb/actions/runs/52376359764) passed all eight jobs on [2c4b843](https://github.com/acneism/casketdb/commit/2c4b8436d208dda837b5ffaf6d5334481df9cc4e), including native Linux, Windows and macOS tests, Linux `-race`, the Redis differential test and the TLS container restart. Linux coverage was 87.8% for Bitcask, 88.9% for replica and 88.5% for server.
