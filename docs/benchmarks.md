@@ -1,6 +1,6 @@
 # Benchmarks
 
-The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
+Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol). Neither measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
 ## Azure GET/SET A/A pilot
 
@@ -305,12 +305,62 @@ One correction: 33 bytes is the size of a **stored record** for this plain SET, 
 
 **Not adopted.** The RC reads the clock before looking up a standalone GET key. The isolated P10 candidate looks up the key once under the same shard read lock, then checks the clock only for a nonzero expiry. A counting clock confirmed one call on the RC versus zero on the candidate for misses and non-expiring hits, and one on both for expiring hits. Transactions keep their fixed timestamp. These are call counts, not syscall counts or evidence of a speedup. See the [correctness checks](release.md#p10-and-cdb-07-checks).
 
-The P10 recalculation of the [64 Azure rows](azure-aa-2026-12-29.csv) agrees with the [pilot](#azure-getset-aa-pilot). It uses the same observations, not a replication. Do not size a 4+4 release test from the 2+2 pilot. The four target-host steps remain open:
+The P10 recalculation of the [first 64 Azure rows](azure-aa-2026-12-29.csv) agrees with the [pilot](#azure-getset-aa-pilot); it is not a replication. A separate Azure session on 2026-12-29 covered **two of four steps on 2+2 vCPUs**, not the 4+4 release target:
 
-1. Run fresh-process A/A on the intended Azure host. Use its paired variation to fix the sample size and predeclare a useful GET effect, latency limits and a drain deadline. Require every scheduled reply to be accounted for; reject incomplete runs as evidence of equal load.
-2. Profile baseline and candidate separately using the real clock, then alternate unprofiled pairs from identical snapshots. Test 50 × 16, low concurrency and depth 1, with misses, immortal hits, long-TTL hits, mixed keys and unchanged SET. Include at least 30 s of sustained SET, per-second counts and scheduled load. The manual-clock working-set benchmark cannot decide this change.
-3. Only consider adopting the candidate if GET improves repeatably without material control or tail regressions. Screen Redis 8.12.2 with one and three I/O threads separately on the target, then compare the selected reference against the approved RC under the [release criteria](#paired-redis-8122-check).
-4. Recheck SET at 4, 8 and 50 clients: batch widths, shard acquisition, post-release waits and logical writes. Preserve routing, error handling, write and sync barriers and atomic commit ordering. Do not repeat the rejected worker or unconditional yield as new proposals.
+1. **Done on 2+2:** fresh-process A/A, paired variation, sample-size rule, effect and latency limits, and accounting for every scheduled reply.
+2. **Done on 2+2:** separate real-clock CPU profiles, unprofiled snapshot pairs, GET controls and unchanged SET, including 30 s at fixed load with per-second counts. This is not 30 s of saturated SET.
+3. **Partial:** keep P10 out of the RC. GET improved on non-expiring hits and misses, but the lower bound missed the useful-effect threshold, TTL hits slowed down and not all latency limits were cleared. Still needed: fresh A/A on 4+4, screen Redis 8.12.2 with one and three I/O threads separately, then compare the selected reference against the approved RC under the [release criteria](#paired-redis-8122-check).
+4. **Open on Azure:** recheck SET at 4, 8 and 50 clients: batch widths, shard acquisition, post-release waits and logical writes. Preserve routing, error handling, write and sync barriers and atomic commit ordering. Do not repeat the rejected worker or unconditional yield as new proposals.
+
+#### Azure P10 protocol
+
+A/A ran 18:04:33–18:14:30 UTC, A/B 18:17:13–18:35:57 UTC. Both used the same boot in Sweden Central: `Standard_B4s_v2`, Xeon Platinum 8370C, Ubuntu 24.04, kernel `7.0.0-1017-azure`, ext4 on a 30 GiB Standard SSD LRS OS disk (ReadWrite cache, 500 IOPS, 100 MB/s). Pin SMT siblings 0–1 to the server and 2–3 to the client including its scheduler, `GOMAXPROCS=2` each. Go 1.27.5 linux/amd64, `CGO_ENABLED=0`, `-trimpath -buildvcs=false -pgo=off`. A is `52ee8f8`; B is the **same binary** in A/A and the isolated lazy-clock change in A/B. Timed server SHA-256 prefixes: `9bcdc049b3f4` and `fb128dcb455c`.
+
+- Use [the same PCG traces, values and restart checks](#paired-redis-7216-check), four logs, `everysec`, merge off. Start fresh processes from checksum-verified copies of three stopped RC snapshots: one million keys with no TTL, all with `PX 10800000`, or the first half of the permuted fill sequence with that TTL. Check cardinality, TTL counts and zero expirations. Misses replace the initial `k` with `x` and require a null bulk reply. `mix` means GET on mixed expiries, not mixed reads and writes.
+- Each block runs groups in this order: (hit, SET), (low, single, miss), (TTL), (mix), (paced GET, paced SET). Use one process per group and label, switching AB/BA between groups and reversing each block. Run only the first group in the last four blocks of each phase. Warm up each case with 10% of its timed count. At saturation time 1.6 million replies per case except low (640,000) and single (40,000). Use 50 × 16 unless indicated.
+- Predeclared rule: run eight A/A pairs for the first group (core) and four for each other group. For GET hit paired log throughput SD ≤ 0.03 use 12 core A/B pairs; above 0.03 through 0.08 use 16; above 0.08 stop. Use eight A/B pairs for each other group. Require a GET hit throughput lower bound > 1.03, other saturation throughput lower bounds ≥ 0.97 and 50 × 16 GET hit and SET p95 and p99 upper bounds ≤ 1.05 at both saturation and scheduled load. These are candidate checks, not the Redis 10% criterion.
+- Use geometric means of within-block B/A ratios with approximate two-sided 95% Student t intervals on log ratios (`n − 1` degrees of freedom). Medians describe individual builds, not the paired effect. No blocks removed, no adjustment for multiple comparisons. Do not pool with earlier runs or size a release test from this session.
+
+#### Azure P10 results
+
+**A/A noise.** The GET hit SD selected 12 core A/B pairs. SET favored B in all eight **identical-build** pairs, including both orders. Treat small SET differences with caution; investigate this imbalance before using SET as a release control. Do not subtract it from A/B.
+
+| A/A case | Pairs | Throughput B/A [95%] | Log SD: throughput / p95 / p99 |
+| --- | ---: | ---: | ---: |
+| GET hit | 8 | 1.0037 [0.9913, 1.0163] | 0.01491 / 0.02651 / 0.05629 |
+| SET | 8 | 1.0212 [1.0094, 1.0331] | 0.01390 / 0.01523 / 0.06099 |
+| Scheduled GET | 4 | 1.0000 [1.0000, 1.0000] | <0.00001 / 0.36999 / 0.15472 |
+| Scheduled SET | 4 | 1.0000 [1.0000, 1.0000] | <0.00001 / 0.06365 / 0.03168 |
+
+**A/B saturation.** P10 won all 12 non-expiring GET pairs at 50 × 16 (B/A 1.0385 in AB order and 1.0396 in BA order). The estimated improvement was **3.90% [2.61%, 5.21%]**. The lower bound did not exceed 3%. SET showed no clear benefit. The TTL slowdown stayed inside the 3% control margin; a 50/50 TTL mix showed no clear gain.
+
+| Case | Pairs | RC/s | P10/s | Throughput B/A [95%] | P10 faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET hit | 12 | 932,453 | 963,262 | 1.0390 [1.0261, 1.0521] | 12 |
+| SET | 12 | 567,015 | 568,668 | 1.0060 [0.9900, 1.0224] | 6 |
+| GET hit, 8 × 16 | 8 | 928,238 | 962,061 | 1.0314 [1.0014, 1.0622] | 7 |
+| GET hit, 1 × 1 | 8 | 26,851 | 26,781 | 1.0017 [0.9855, 1.0182] | 5 |
+| GET miss | 8 | 1,371,638 | 1,466,564 | 1.0708 [1.0532, 1.0887] | 8 |
+| GET TTL | 8 | 928,124 | 910,562 | 0.9817 [0.9711, 0.9925] | 1 |
+| GET mix | 8 | 931,721 | 923,270 | 0.9950 [0.9893, 1.0007] | 2 |
+
+Separate instrumented server processes profiled eight million non-expiring GETs per build after 400,000 warm-up hits. Cumulative CPU shares for `nowMs` and `time.Now` were 2.81% and 2.33% on the RC; neither appeared in the P10 profile. These shares overlap and must not be added. `GetString` accounted for 39.82% / 35.88% and `readStored` / `readStoredEntry` for 34.09% / 13.45% respectively. The latter functions cover different work after the lookup moved. No profiler was active in the timed pairs.
+
+**A/B latency.** Medians in ms are RC / P10. Lower ratios are better. Saturation starts at pipeline send. [Scheduled load](#matched-load) starts at planned release, including client delay and backlog: 100,000 commands/s for 8 s of GET then 30 s of SET, allowing at most 5 s to drain each. Scheduled throughput reflects the offer, not capacity.
+
+| Case | p50 ms | p95 B/A [95%] | p99 ms | p99 B/A [95%] | p99.9 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GET hit | 0.790 / 0.756 | 0.9855 [0.9611, 1.0104] | 2.252 / 2.205 | 0.9848 [0.9276, 1.0456] | 4.804 / 4.998 |
+| SET | 1.140 / 1.142 | 1.0003 [0.9846, 1.0162] | 5.417 / 5.484 | 1.0080 [0.9661, 1.0518] | 25.600 / 18.693 |
+| Scheduled GET | 0.139 / 0.136 | 1.0905 [0.5332, 2.2306] | 1.657 / 1.810 | 1.0810 [0.9398, 1.2434] | 3.024 / 3.224 |
+| Scheduled SET | 0.154 / 0.152 | 0.9863 [0.9355, 1.0398] | 2.220 / 2.227 | 1.0063 [0.9718, 1.0420] | 3.831 / 3.941 |
+
+The intervals cannot rule out >5% regressions for saturated SET p99 or scheduled GET p95 and p99. This does not establish a regression. Scheduled GET median p99 dispatch lag was 1.277 / 1.409 ms. The scheduler shares two logical CPUs with the client; do not attribute these tails to the server alone.
+
+- All 125.44 million A/A and 225.28 million A/B timed replies passed. After each clean restart (24 A/A, 40 A/B), all one million keys matched the write trace. This is not a power-loss test.
+- No scheduled work was skipped or started a full 8 ms period late. Of 91.2 million scheduled replies, 64 A/A and 144 A/B SET replies completed during drain (maximum overrun 0.244 ms); all were counted. During the 30 s A/B windows, completed SETs per second ranged from 99,680 to 100,224 on the RC and 99,808 to 100,208 on P10.
+- Across the 32 minutes overlapping the window from A/A start to A/B finish, Azure Monitor reported CPU and credit data in 31 buckets, disk data in 29. Observed credits remaining: 111.92–121.65; peak minute averages: 62.32% CPU, 1% disk IOPS and 15% bandwidth limits. Guest iowait was 1.66% / 1.46% in A/A and A/B with zero reported steal or added cgroup throttling. Missing buckets and minute averages cannot exclude short stalls.
+- [All 248 trials in execution order (CSV)](azure-p10-2026-12-29.csv). Pair by `phase`, `block` and `case`. Use `count / seconds`, not the outer UTC windows. Latency and dispatch lag are in µs. `writes` and `fsyncs` include warm-up; `restart_reads` appears on SET rows. For scheduled cases sum the semicolon-separated `per_second` counts and `drain_replies` to recover `count`.
 
 ### P08 routing audit
 
