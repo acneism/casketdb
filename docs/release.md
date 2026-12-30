@@ -12,6 +12,13 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## P11 independent log checks
+
+The external P11 `skip-busy` patch was tested only in a temporary Linux copy of `4a72dd1` under WSL2. **Not adopted or timed.** The [Azure log-count screen](benchmarks.md#azure-p11-set-controls-and-log-count) used the unchanged RC.
+
+- On the RC, overwriting the same 16 keys in 16 distinct shards yielded 1, 2 or 4 wait points and logical writes for 1, 2 or 4 logs, always 560 record bytes. All six layout × `everysec` / `always` cases passed readback after restart. Blocking writer election on the first log prevented the idle second log from draining in both policies. This expected failure of the experimental progress assertion is not a lost ACK.
+- The isolated patch deferred busy writers once, then waited for all outstanding writes and the required syncs. Focused storage and server tests passed 20 Linux `-race` repetitions. Extra checks exercised an owned writer and an `everysec` → `always` transition on the candidate path. `internal/bitcask`, `internal/server` and `cmd/casketdb` passed under `-race`, as did 150,000 differential commands against Redis 7.2.16 (seeds 1, 97 and 1234). This does not establish a speedup, power-loss safety or [release readiness](#release-gates).
+
 ## P10 and CDB-07 checks
 
 Local checks based on `28e20d8`, Go 1.27.5, Windows amd64 and Linux amd64 under WSL2. The [server test client](../internal/server/server_test.go) previously set one absolute deadline when dialing. A `net.Pipe` regression with an expired deadline failed immediately on PING (`write pipe: i/o timeout`). `testConn.do` now sets one ten-second budget for the write and reply **after** encoding each command. Direct reads, explicit short deadlines, benchmark clients and production timeouts are unchanged.
