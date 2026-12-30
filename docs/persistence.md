@@ -37,7 +37,7 @@ These are checkpoints, not a single timeline: `always` waits for sync **before**
 | Successful reply | All affected write sequences have completed; `always` also waits for all required syncs. | The committed values have been published. `everysec` does not guarantee atomicity across power loss. |
 | Clean close and reopen | Queued writes are drained and active files synced. The last write wins for each key. | Recovery preserves the committed batch, subject to subsequent writes. |
 
-See the [multi-log tests](../internal/bitcask/multilog_test.go) for missing parts, repeated keys, write/sync errors and policy changes. The [process crash test](../cmd/casketdb/crash_test.go) kills the server after the last reply, not at every intermediate checkpoint.
+See the [multi-log tests](../internal/bitcask/multilog_test.go) for missing parts, repeated keys, write/sync errors and policy changes. The [prefix tests](release.md#p12-crash-prefix-checks) check recovery from truncated copies of one- and four-log transactions assuming `always` sync ordering. The [process crash test](../cmd/casketdb/crash_test.go) kills the server after the last reply, not at every intermediate checkpoint.
 
 A data log write, fsync or file rotation failure is sticky. The database rejects further writes and reports the original failure on `SAVE` and shutdown even with an empty queue. It still closes files and releases locks. A rotation can fail while reserving a commit record after another log has already received one. An error is not proof of rollback. Fix the disk, restart and check the recovered state before retrying a non-idempotent command. Do not rely on the page cache after a failed fsync.
 

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
+Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count) · [P12 CPU replay](#p12-server-cpu-per-set) · [P12 one versus four logs](#azure-p12-one-versus-four-logs). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
 ## Azure GET/SET A/A pilot
 
@@ -446,6 +446,100 @@ Azure Monitor coverage: one-minute averages from first A/A start through last ph
 | Short + probe | 16 | 15 / 14 / 14 | 114.93–121.15 | 58.29 / 1 / 21 | 2.46 / 1.42 |
 | New short series | 33 | 33 / 32 / 32 | 94.99–122.11 | 58.39 / 1 / 23 | 2.12 |
 | Long + layouts | 84 | 83 / 78 / 81 | 73.73–121.45 | 61.40 / 4 / 28 | 2.09 / 1.15 |
+
+### P12 server CPU per SET
+
+**Offline replay, not a new Azure run.** The three [P11 A/A series](#p11a-crossover) at `c863f87` account for 584 rows and 1,953,052,896 timed replies. The six SET intervals reproduce: only the 30 s series cleared both equivalence checks. This does not explain the old P10 imbalance or establish GET equivalence. The separate [layout CSV](azure-p11-layout-2026-12-29.csv) contains 36 rows and 277,586,224 replies (file SHA-256 `c12201be1f4f707b53d5e60455057ef149d6b98b1bcf2d9611e40b328309876a`).
+
+The archived Azure runner sampled **server process** `utime` and `stime` (`/proc/<pid>/stat`, fields 14 and 15), converting ticks with `SC_CLK_TCK`. All 36 CSV deltas match the samples after warm-up and after the client finished. They include server background work, checkpoint overhead and drain, not client CPU. Per-reply CPU demand `D = (user_ns + system_ns) / count` is neither response time nor a per-request timer. Rate `R = sum(per_second) / 30` excludes drain. `D × R / 10⁹` therefore approximates busy logical CPUs, not physical cores. The drain CPU cannot be isolated from these samples.
+
+Medians over four processes per layout at saturation, 50 × 16, `everysec`, 2+2 vCPUs. Compute each column per process first; the user and system medians need not add to the total median. `growth` measures log growth, not physical bytes transferred.
+
+| Logs | SET/s | Server CPU ns/SET | User ns/SET | System ns/SET | CPU equivalents | SETs/logical write | Growth B/SET |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 650,228 | 2,979 | 2,277 | 705 | 1.941 | 16.84 | 33.99974 |
+| 2 | 619,114 | 3,125 | 2,364 | 760 | 1.935 | 8.47 | 33.99975 |
+| 4 | 582,859 | 3,328 | 2,470 | 858 | 1.937 | 4.28 | 33.99975 |
+
+- Using the [same four paired blocks and log-ratio intervals](#p11b-log-count-screen), **CPU demand 4/1** was 1.1152 [1.1085, 1.1219] and **4/2** was 1.0646 [1.0607, 1.0684]. These nearly match *inverse* throughput ratios (1/4 and 2/4). This is not independent evidence: the metrics share the reply count and all layouts used about 1.94 logical CPUs. Four logs ran last in every saturation block, and the layouts used different files.
+- At the same scheduled 100,000 SET/s, CPU demand was 4,135 / 4,208 / 4,398 ns per reply for 1 / 2 / 4 logs. The 4/1 ratio was 1.0656 [1.0601, 1.0710]. Fewer logical writes at similar log growth support testing batching costs first. They do not isolate syscall cost, contention, rotation, GC or filesystem placement.
+- The separate [instrumented run](azure-p11-diagnostics-2026-12-29.csv) recorded 4,236,920 wait points in 1,069,754 multi-log batches and 4,018,012 logical writes. Only 3.897% of batches had an eligible later log at the first condition wait. Neither that fraction nor overlapping wait times estimate a skip-busy speedup.
+
+### Azure P12 one versus four logs
+
+**One log delivered 10.86% more saturated SETs and used 10.30% less server CPU per SET than four logs. Keep the default unchanged.** One log won all 12 pairs, but two GET latency intervals failed to rule out a >5% regression. At 100,000 SET/s, p95 and p99 improved while p99.9 rose **16.36%**. This compares two layouts of the same CasketDB binary, not Redis, a different GET implementation or a writer scheduling patch.
+
+On 2026-12-30, 09:46:09–12:18:33 UTC, a new session repeated the [P11 host configuration](#azure-p11-set-controls-and-log-count) in Sweden Central: `Standard_B4s_v2`, Xeon Platinum 8370C, Ubuntu 24.04, `7.0.0-1017-azure`, ext4 on the Standard SSD OS disk. SMT siblings 0–1 served requests and 2–3 ran the client and pacer, `GOMAXPROCS=2` each. This is **2+2**, not the [4+4 release comparison](#methodology-notes). Server `52ee8f8` (same production code as `c863f87`), SHA-256 prefix `9bcdc049b3f4`; client `bec011b34731`. No profiler ran during these trials.
+
+- **Setup:** 50 TCP connections × depth 16, `everysec`, automatic merge off, 64 MiB data files. Prefill one million non-expiring 10-byte keys with three-byte values. Make separate stopped snapshots for four logs (`671c7d0ac223`) and one (`8fb1974fa3d9`). For every trial, copy into a new directory, fsync files and directories, check the layout-specific digest and start a fresh process. Slots X/Y select the parent directory and port 26471/26472 together. Join neutral run IDs to the saved schedule after collection.
+- **Saturation:** warm up 160,000 GET hits, time 1,600,000 (`count / seconds`), then run SET overwrites in the same process. The SET-only control omits GET. Continue the same 64,000-command PCG ring per connection across 5 s warm-up and 30 s measurement. SET rate is `sum(per_second) / 30`, excluding `drain`. Full-run percentiles include drain and start at pipeline send. Request/expected-reply trace prefixes: GET `f9f8e7c4c39b`, SET ring `ffec09a98ae0`.
+- **[Scheduled load](#matched-load):** 100,000 commands/s, GET for 8 s then SET for 30 s after 80,000 and 500,000 warm-up commands respectively. Trace prefixes: `6ffe1670f4cb` and `9df7a911a68e`. Queue every pipeline at its original release time, allow up to 5 s to drain and include dispatch lag and backlog in latency. Divide in-window completions by 8 or 30; these rates reflect the offer, **not capacity**.
+- **Analysis:** pair by `stage`, `case`, `op`, `pair` in the [A/A CSV](azure-p12-aa-2026-12-30.csv) and [A/B CSV](azure-p12-confirm-2026-12-30.csv). Report geometric means of paired B/A ratios with two-sided 95% Student t intervals on log ratios as in [P11A](#p11a-crossover). The unit is a process pair, not a reply or a second. No exclusions, pooling with P11 or multiple-comparison adjustment.
+
+#### P12 controls and sample size
+
+A/A used four logs on both sides. In each block, balance AB/BA with A in X/Y and B in the opposite slot. Shuffle both saturation scenarios together within each block. Seeds for SET after GET, SET only, their interleaving and scheduled A/A: `41220261230`, `41220261233`, `41220261235`, `41220261234`. Both required SET throughput intervals fell inside **[0.99, 1.01]**. The gate did not test latency equivalence: even scheduled A/A SET p99 favored B. Do not subtract the pilot difference from A/B.
+
+| A/A case | Pairs | Throughput B/A [95%] | p95 B/A [95%] | p99 B/A [95%] | Log SD: rate / p95 / p99 |
+| --- | ---: | --- | --- | --- | --- |
+| GET hit | 16 | 1.000478 [0.992081, 1.008945] | 1.00030 [0.98301, 1.01790] | 1.00201 [0.96400, 1.04152] | 0.01582 / 0.03272 / 0.07258 |
+| SET after GET | 16 | 0.999936 [0.996338, 1.003548] | 1.00028 [0.99823, 1.00234] | 1.00492 [0.99698, 1.01292] | 0.00677 / 0.00386 / 0.01488 |
+| SET only | 16 | 1.000577 [0.995553, 1.005627] | 1.00106 [0.99703, 1.00511] | 1.00202 [0.98793, 1.01630] | 0.00945 / 0.00757 / 0.02657 |
+| Scheduled GET | 8 | — | 0.87849 [0.44488, 1.73474] | 1.03776 [0.89945, 1.19733] | — / 0.81387 / 0.17109 |
+| Scheduled SET | 8 | — | 0.97440 [0.81071, 1.17113] | 0.96090 [0.92985, 0.99298] | — / 0.21998 / 0.03929 |
+
+- **Primary:** require the lower bound for saturated SET after GET to exceed **1.05**. A = four logs, B = one. All 12 new pairs ran in the specified order `ABX ABY BAY BAX / BAY ABY BAX ABX / BAY BAX ABY ABX` (seed `41220261231`). The first two letters give process order; the last assigns A's slot. Each group of four covers all crossings. This removes the four-logs-last imbalance of the [screen](#p11b-log-count-screen).
+- **Latency:** require each GET and SET p95 and p99 upper bound ≤1.05 in both modes and no skipped work. At true ratio 1 and 80% power, the scheduled pilot suggested GET p95/p99 **2,184 / 97** pairs and SET **160 / 6**. Use `ceil(((1.959964 + 0.841621) × s / ln(1.05))²)` with the **unrounded** sample SD of paired log ratios `s` from the CSV. These normal approximations are noisy. The sizing rule rounded the largest estimate up to a block of four, with a minimum of 24 and a maximum of **32** fixed before A/B. All 32 scheduled pairs ran (seed `41220261232`); the cap was below three of the four estimates.
+
+#### P12 paired results
+
+Medians of individual runs, **four logs / one log**. The paired estimates below are not quotients of these medians.
+
+| A/B case | Pairs | Completed/s | p50 ms | p95 ms | p99 ms | p99.9 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET hit | 12 | 970,207 / 968,718 | 0.7624 / 0.7585 | 1.6179 / 1.6281 | 2.1789 / 2.1882 | 4.5555 / 4.6427 |
+| SET after GET | 12 | 591,831 / 656,327 | 1.1110 / 0.9776 | 3.0028 / 2.6784 | 4.7631 / 4.6881 | 24.0705 / 16.6472 |
+| Scheduled GET | 32 | 100,000 / 100,000 | 0.1328 / 0.1328 | 0.3358 / 0.3304 | 1.7091 / 1.6580 | 3.0660 / 2.9982 |
+| Scheduled SET | 32 | 100,000 / 100,000 | 0.1466 / 0.1416 | 0.9597 / 0.7081 | 2.1683 / 2.0203 | 3.9469 / 4.3208 |
+
+| A/B case | Throughput B/A [95%] | p95 B/A [95%] | p99 B/A [95%] | Exploratory p99.9 B/A [95%] |
+| --- | --- | --- | --- | --- |
+| GET hit | 1.001769 [0.992085, 1.011549] | 1.00577 [0.98240, 1.02969] | 1.00196 [0.95159, 1.05500] | 1.03523 [0.93802, 1.14250] |
+| SET after GET | 1.108646 [1.104149, 1.113162] | 0.89182 [0.88961, 0.89403] | 0.98363 [0.97131, 0.99610] | 0.72712 [0.55423, 0.95394] |
+| Scheduled GET | — | 0.91983 [0.76897, 1.10029] | 0.97436 [0.93278, 1.01778] | 0.97026 [0.92486, 1.01787] |
+| Scheduled SET | — | 0.69761 [0.63093, 0.77135] | 0.92746 [0.90643, 0.94897] | 1.16363 [1.02083, 1.32640] |
+
+**Primary passed; latency did not.** SET throughput B/A was 1.112291 in AB order and 1.105013 in BA order. GET showed no clear throughput benefit. The upper bounds for saturated GET p99 (1.05500) and scheduled GET p95 (1.10029) exceeded 1.05. Neither establishes an actual GET regression.
+
+Server CPU and logical writes per reply are medians; fsync and rotation counts are per-run ranges, A / B. As in the [CPU replay](#p12-server-cpu-per-set), the server counters span the end of warm-up through client completion, including drain and background work. Log growth was about 34 bytes per SET in both layouts. Logical writes are not physical IOPS.
+
+| SET mode | CPU ns/SET | CPU B/A [95%] | Writes/SET | Fsyncs | Rotations |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Saturation | 3,236.0 / 2,904.1 | 0.89698 [0.89559, 0.89837] | 0.234339 / 0.059636 | 128 / 39–40 | 8 / 9–10 |
+| Scheduled | 4,310.0 / 4,043.3 | 0.93714 [0.93372, 0.94057] | 0.245845 / 0.062328 | 120 / 32 | 0 / 2 |
+
+#### P12 rare SET delays
+
+**Scheduled SET p99.9 was higher with one log in 29/32 pairs.** This was a post hoc check, not a prespecified endpoint. Of six million SET pipelines per layout, 19 / 334 started at least one connection period (8 ms) late. All 19 for A were in pair 12. Pair 6 alone accounted for 315 of B's 334, with a maximum reply latency of 60.062 ms. Yet p99.9 was higher for B in **25 of the 27 pairs** with no such late starts on either side. All pairs remain in the estimates. The per-run maximum rose in 31/32 pairs; its median was 5.903 / 13.542 ms. No scheduled GET pipeline started a full period late.
+
+- **Rotation is a hypothesis, not a measured cause.** With merge off, `rotations` is the increase in data file count. Scheduled SET rotated twice in every one-log run and never with four logs. The one-log file started at 50,999,830 bytes. At uniform growth, `(j × 64 MiB − active_start) × 30 / growth` puts the two boundaries near 4.74 and 24.48 s. The scheduled CSV has no per-second latency distribution or event timestamps to match against those estimates.
+- **Separate saturation check:** one log rotated ten times in 11 runs and nine times in one. For each boundary `j = 1…rotations`, find the first cumulative `per_second` count reaching `(j × 67,108,864 − active_start) / 34` for this fixed-size record. The 119 estimated crossings fall in 119 of 360 one-second bins. **All 12 runs** had their highest `per_p999_us` in one of those bins. Moving each threshold by ±1,100 replies to allow for in-flight commands, coalesced keys and unused file ends did not change any bin. These are estimates from completions, not event times. The bins recur about every three seconds, so other periodic work can coincide. They do not explain scheduled latency by themselves.
+- The [rotation path](../internal/bitcask/group.go) waits for writes, syncs the old file and creates the next file under the log lock. The separate P12 diagnostic pass did not run: there are no fsync durations, heap/GC samples or isolated drain CPU measurements for this session. In a separate Azure diagnostic, shift the file boundaries while keeping the logical workload fixed and align rotation, fsync, GC and client dispatch timestamps with slow replies. Do not use instrumented runs for throughput comparisons.
+
+#### P12 accounting and host checks
+
+| Stage | UTC | Trials | Timed replies | During drain | Restart reads | Guest iowait |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `aa` | 09:46:09–10:36:23 | 64 | 1,190,127,088 | 51,183 | 64,000,000 | 2.340% |
+| `paceaa` | 10:45:54–10:58:46 | 16 | 60,800,000 | 218 | 16,000,000 | 0.516% |
+| `ab` | 11:01:30–11:21:44 | 24 | 488,067,728 | 19,193 | 24,000,000 | 2.137% |
+| `paceab` | 11:26:30–12:18:33 | 64 | 243,200,000 | 272 | 64,000,000 | 0.425% |
+
+- All **1,982,194,816 timed replies** and **168 million reads after clean restart** passed. No scheduled work was skipped. Check the command deltas across warm-up and timed boundaries separately, allowing for `INFO`. Repeated SETs of a key write the same complemented value; readback checks final state, not every intermediate write or power loss.
+- The 304 CSV rows are in execution order. `id` identifies a trial; count `restart_reads` once on SET. `active_start` and `active_end` list bytes per log. For `long` and `load`, `sum(per_second) + drain = count`. Latencies and lag are in µs; `per_p999_us` covers only the 30 in-window seconds of saturated SET.
+- Azure Monitor reported CPU and credits for all 153 overlapping one-minute buckets, OS disk IOPS for 116 and bandwidth for 134. Credits remaining: 74.02–121.54. Peak minute averages: 60.265% CPU, 2% of the IOPS limit and 28% of the bandwidth limit. No guest steal or added cgroup throttling. Missing data and minute averages cannot exclude brief stalls.
+
+Before recommending a layout, repeat A/A for other workloads, cover 4/8/50 clients at depths 1/16, TTL and mixed traffic, and test atomic MSET/MULTI under `always` separately. [Prefix recovery](release.md#p12-crash-prefix-checks) does not replace rotation, merge, backup or failover tests. No `META` changes or migration. Selecting Redis 8.12.2 I/O threads under the same CPU budget and testing the [10% claim](#paired-redis-8122-check) remain separate work.
 
 ### P08 routing audit
 

@@ -12,6 +12,15 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## P12 crash-prefix checks
+
+The [P12 tests](../internal/bitcask/p12_crashprefix_test.go) exercise the storage engine's atomic `DB.Update` path, not a pipeline of independent SETs. Start with synced old values, perform one atomic overwrite under `SyncAlways`, close the fixture, and truncate **a fresh copy** for each possible outcome below. The retained prefixes represent intermediate states during the transaction, not permission to lose an acknowledged `always` write.
+
+- **Four logs:** before the first barrier, retain none, all but the last byte, or all of each new part, with no markers. All 81 cases recover four old values. After the first barrier, retain all parts and make the same three choices for each commit marker. In 16 cases no marker is complete (all old); in 65 at least one survives (all new). Check values and cardinality on open and again after merge, close and reopen. The two phases share the all-parts/no-markers boundary: 162 cases, 161 distinct prefix combinations.
+- **One log:** cut at every byte boundary from the previous end through the end of the two-key batch. All 58 incomplete prefixes recover both old values; only the full batch recovers both new values.
+
+On `c863f87` plus these tests, Go 1.27.5: `go test -count=1 ./internal/bitcask` passed on Windows amd64. On Linux amd64 under WSL2, `go test -race -count=2 -run '^TestP12' ./internal/bitcask` passed **442/442** cases and `go test -race -count=1 ./internal/bitcask` passed. This model assumes the [sync ordering](persistence.md#standalone-crash-contract); it does not test actual power loss, directory durability, reordered writes, interrupted merge, concurrent transactions or Raft. It does not extend `always` guarantees to `everysec`.
+
 ## P11 independent log checks
 
 The external P11 `skip-busy` patch was tested only in a temporary Linux copy of `4a72dd1` under WSL2. **Not adopted or timed.** The [Azure log-count screen](benchmarks.md#azure-p11-set-controls-and-log-count) used the unchanged RC.
