@@ -5,10 +5,6 @@
   </picture>
 </h1>
 
-<p align="center">
-  <a href="https://github.com/acneism/casketdb/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/acneism/casketdb/actions/workflows/ci.yml/badge.svg"></a>
-</p>
-
 CasketDB is a Redis-compatible key-value store written in Go. It keeps values on disk in a Bitcask log, runs commands on all cores, and can replicate through Raft to tolerate a node failure.
 
 Any Redis client — `redis-cli`, `redis-benchmark`, go-redis, redis-py — works with CasketDB unchanged, within the [supported commands](docs/commands.md).
