@@ -1,6 +1,6 @@
 # Benchmarks
 
-Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count) · [P12 CPU replay](#p12-server-cpu-per-set) · [P12 one versus four logs](#azure-p12-one-versus-four-logs). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
+Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count) · [P12 CPU replay](#p12-server-cpu-per-set) · [P12 one versus four logs](#azure-p12-one-versus-four-logs) · [P13 rotation timing audit](#p13-rotation-timing-audit) · [P13 rotation diagnostics](#azure-p13-rotation-diagnostics). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
 ## Azure GET/SET A/A pilot
 
@@ -524,7 +524,7 @@ Server CPU and logical writes per reply are medians; fsync and rotation counts a
 
 - **Rotation is a hypothesis, not a measured cause.** With merge off, `rotations` is the increase in data file count. Scheduled SET rotated twice in every one-log run and never with four logs. The one-log file started at 50,999,830 bytes. At uniform growth, `(j × 64 MiB − active_start) × 30 / growth` puts the two boundaries near 4.74 and 24.48 s. The scheduled CSV has no per-second latency distribution or event timestamps to match against those estimates.
 - **Separate saturation check:** one log rotated ten times in 11 runs and nine times in one. For each boundary `j = 1…rotations`, find the first cumulative `per_second` count reaching `(j × 67,108,864 − active_start) / 34` for this fixed-size record. The 119 estimated crossings fall in 119 of 360 one-second bins. **All 12 runs** had their highest `per_p999_us` in one of those bins. Moving each threshold by ±1,100 replies to allow for in-flight commands, coalesced keys and unused file ends did not change any bin. These are estimates from completions, not event times. The bins recur about every three seconds, so other periodic work can coincide. They do not explain scheduled latency by themselves.
-- The [rotation path](../internal/bitcask/group.go) waits for writes, syncs the old file and creates the next file under the log lock. The separate P12 diagnostic pass did not run: there are no fsync durations, heap/GC samples or isolated drain CPU measurements for this session. In a separate Azure diagnostic, shift the file boundaries while keeping the logical workload fixed and align rotation, fsync, GC and client dispatch timestamps with slow replies. Do not use instrumented runs for throughput comparisons.
+- The [rotation path](../internal/bitcask/group.go) waits for writes, syncs the old file and creates the next file under the log lock. The separate P12 diagnostic pass did not run: there are no fsync durations, heap/GC samples or isolated drain CPU measurements for this session. The [separate P13 session](#azure-p13-rotation-diagnostics) shifted these boundaries under the same scheduled load. It cannot retrospectively time the P12 events.
 
 #### P12 accounting and host checks
 
@@ -540,6 +540,103 @@ Server CPU and logical writes per reply are medians; fsync and rotation counts a
 - Azure Monitor reported CPU and credits for all 153 overlapping one-minute buckets, OS disk IOPS for 116 and bandwidth for 134. Credits remaining: 74.02–121.54. Peak minute averages: 60.265% CPU, 2% of the IOPS limit and 28% of the bandwidth limit. No guest steal or added cgroup throttling. Missing data and minute averages cannot exclude brief stalls.
 
 Before recommending a layout, repeat A/A for other workloads, cover 4/8/50 clients at depths 1/16, TTL and mixed traffic, and test atomic MSET/MULTI under `always` separately. [Prefix recovery](release.md#p12-crash-prefix-checks) does not replace rotation, merge, backup or failover tests. No `META` changes or migration. Selecting Redis 8.12.2 I/O threads under the same CPU budget and testing the [10% claim](#paired-redis-8122-check) remain separate work.
+
+### P13 rotation timing audit
+
+**The P12 data cannot distinguish file rotation from a three-second pattern.** A rule that knows nothing about files — flag seconds 3, 6, …, 30 — identifies the same 12/12 worst seconds and 34/36 top-three seconds as the estimated file boundaries. This is an offline replay of the [P12 A/A](azure-p12-aa-2026-12-30.csv) and [confirmation](azure-p12-confirm-2026-12-30.csv) CSVs, not another Azure run. The 304 rows reproduce the [paired results](#p12-paired-results), including the 10.86% saturated SET throughput gain and the 16.36% scheduled SET p99.9 increase. Only **saturated** SET has per-second percentiles.
+
+#### P13 phase checks
+
+Use the 12 `ab` / `after` / `set` / `B` rows. Number the 30 seconds from 1 and mark the [estimated one-log crossings](#p12-rare-set-delays) from cumulative completions. For each process divide the median of `per_p999_us` in marked seconds by the median in the other seconds. Rank the three worst seconds **within each process**, not across runs.
+
+| Rule | Marked seconds | Worst second marked | Top three marked | Geometric mean of median ratios |
+| --- | ---: | ---: | ---: | ---: |
+| Estimated crossings | 119/360 | 12/12 | 34/36 | 3.62735 |
+| Every third second | 120/360 | 12/12 | 34/36 | 3.77861 |
+
+- The rules differ only in second 30 of trial `213`, which rotated nine times. The crossing contrast exceeded 1 in 11/12 runs. Its descriptive 95% Student t interval on 12 log ratios is [2.00030, 6.57786] after exponentiation. This is **not** a multiplier for whole-run p99.9 or an estimate of time spent rotating.
+- Shift each set of marked bins by `s` seconds, wrapping at 30. Shifts 0, 3, …, 24 catch all 12 maxima, shift 27 catches 11, and all 20 other shifts catch none. This is a phase check, not a permutation p-value. The 360 seconds are not independent trials.
+- Four-log controls have a different phase. In `ab` / `after` / `A` all 12 maxima were in seconds 1 modulo 3. In four-log `aa`, the counts were 14/16 and 13/16 after GET (A and B), 13/16 and 9/16 for SET only. Assuming equal progress across logs, map each of the two boundaries per log to the first cumulative count reaching `4 × (j × 67,108,864 − active_start[log]) / 34`. These approximate bins contain 10/12 maxima in `ab` / `after` / `A` and 13/16 in `aa` / `after` / `A`. The CSV has no per-log completion times.
+
+A separate check on the instrumented **P11** four-log [timeline](azure-p11-timeline-2026-12-29.csv), trial `103`, illustrates why not to generalize. With even routing, 34,000,000 prefill bytes and 95,243,384 [warm-up bytes](azure-p11-diagnostics-2026-12-29.csv), the estimated crossing seconds are 8 and 21. They rank 18th and 19th by descending p99.9; the worst was second 1. This one run is not pooled with P12.
+
+#### Separating rotation from periodic sync
+
+[Rotation](../internal/bitcask/group.go) holds `logMu` while waiting for writes, syncing the old file, creating the new one, syncing its directory and sealing the old file. In contrast, the [one-second ticker](../internal/bitcask/db.go) calls [`DB.Sync`](../internal/bitcask/write.go) across logs in order. `syncOnce` snapshots the active file under `logMu` but releases it before the file sync. Both paths increment the same successful file-fsync counter. In all 12 one-log saturation rows, `fsyncs − rotations = 30`. That does not locate waits or show a three-second timer.
+
+### Azure P13 rotation diagnostics
+
+**The largest scheduled SET delays moved with file rotation.** Moving the threshold from 64 to 69 MiB shifted both spikes while keeping two rotations per run. In all 12 instrumented runs that rotated, the pipeline with the slowest reply was scheduled within **0.20 ms** of an actual rotation start. The old-file sync and directory sync accounted for **99.2% of measured rotation time**, not 99.2% of request latency. This experiment does not explain every slow reply or measure saturated throughput.
+
+#### P13 design and accounting
+
+New session on 2026-12-30, Azure Sweden Central, `Standard_B4s_v2`, Xeon Platinum 8370C, Ubuntu 24.04, kernel `7.0.0-1017-azure`. SMT siblings 0–1 served requests and 2–3 ran the client and pacer, `GOMAXPROCS=2` each. The ext4 OS disk was a 30 GiB Standard SSD LRS with ReadWrite caching, 500 IOPS and 100 MB/s. Go 1.27.5 linux/amd64. This is a **2+2 diagnostic**, not the [4+4 Redis comparison](#methodology-notes).
+
+- Repeat the [P12 scheduled workload](#azure-p12-one-versus-four-logs): one log, `everysec`, automatic merge off, 50 TCP connections × depth 16. Use a fresh process and fsynced, digest-checked copy of the stopped P12 snapshot `8fb1974fa3d9` for each trial (one million non-expiring 10-byte keys, three-byte values). Vary `-max-file-size` in bytes, not `META` or routing. Server `52ee8f8` (same production code as `614e3ac`), SHA-256 prefixes `9bcdc049b3f4` server and `bec011b34731` client.
+- Offer 100,000 commands/s: GET hits for 8 s after 80,000 warm-up commands, then SET overwrites for 30 s after 500,000. Trace prefixes `6ffe1670f4cb` and `9df7a911a68e`. Keep latency from **planned release** through reply, including backlog and drain. `late_batches` counts pipelines dispatched at least one connection period (8 ms) late. In-window rate is `sum(per_second)` divided by 8 or 30; `sum(per_second) + drain = count`.
+- First run eight 64 MiB A/A pairs, crossing AB/BA order with A in X/Y twice. Then run six fresh triplets per series, all six permutations of 64/69/192 MiB once each, every size in both slots at each position. X/Y select the directory and port 26471/26472. Seeds in stage order: `41320261230`, `41320261231`, `41320261232`. Join the saved plan by `id`. No exclusions or pooling across stages or sessions.
+
+| Stage and CSV | UTC | Trials | Timed replies | During drain | Late pipelines | Guest iowait |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [A/A](azure-p13-aa-2026-12-30.csv) | 16:41:55–16:55:00 | 16 | 60,800,000 | 0 | 21 | 0.493% |
+| [Clean](azure-p13-clean-2026-12-30.csv) | 16:56:56–17:11:41 | 18 | 68,400,000 | 16 | 20 | 0.333% |
+| [Probe](azure-p13-probe-2026-12-30.csv) | 17:14:13–17:29:01 | 18 | 68,400,000 | 0 | 2 | 0.341% |
+
+All **197,600,000 timed replies** and **52 million reads after clean restart** passed. No work skipped. Count `restart_reads` once per process on SET; this verifies final values, not power-loss durability. Of 49 overlapping one-minute buckets, Azure Monitor reported CPU and credits in 48, disk IOPS in 45 and bandwidth in 49. Credits remaining 121.12–126.56; peaks 39.31% CPU, 1% of IOPS and 15% of bandwidth. No guest steal or added cgroup throttling. Minute averages cannot rule out short stalls.
+
+#### P13 uninstrumented results
+
+For each operation pair processes within `block`. Report geometric mean ratios with two-sided 95% Student t intervals on the paired log ratios (7 degrees of freedom for A/A, 5 for clean). No multiple-comparison adjustment. Both A/A in-window rate ratios were exactly 1 [1, 1], inside the required [0.99, 1.01]. This checks delivery of the offer, **not capacity or latency equivalence**.
+
+| A/A | p95 B/A [95%] | p99 B/A [95%] | Log SD: p95 / p99 / p99.9 |
+| --- | --- | --- | --- |
+| GET | 0.88173 [0.61413, 1.26593] | 1.00018 [0.94036, 1.06381] | 0.43262 / 0.07378 / 0.10128 |
+| SET | 1.10014 [0.82932, 1.45940] | 0.99106 [0.92466, 1.06223] | 0.33802 / 0.08295 / 0.14703 |
+
+Clean SET medians across six processes per size. `fsyncs` counts successful file syncs, not directory syncs. CPU is the server's `(user_ns + system_ns) / count` from the end of warm-up through completion, including background work and drain.
+
+| MiB | Rotations | Fsyncs | p50 ms | p95 ms | p99 ms | p99.9 ms | Max ms | CPU ns/SET |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 2 | 32 | 0.1379 | 0.3696 | 1.8853 | 4.1097 | 13.2802 | 3,903.3 |
+| 69 | 2 | 32 | 0.1380 | 0.5163 | 1.9302 | 4.4235 | 15.0728 | 3,890.0 |
+| 192 | 0 | 30 | 0.1381 | 0.5832 | 1.9399 | 3.4093 | 5.8111 | 3,873.3 |
+
+| Clean paired metric | 69/64 MiB [95%] | 192/64 MiB [95%] |
+| --- | --- | --- |
+| GET p95 | 1.150637 [0.741304, 1.785996] | 1.282969 [0.967364, 1.701541] |
+| GET p99 | 1.102781 [0.958660, 1.268567] | 1.010938 [0.873553, 1.169929] |
+| SET p95 | 1.370597 [0.957890, 1.961118] | 1.391956 [0.945845, 2.048476] |
+| SET p99 | 1.022419 [0.972921, 1.074437] | 1.011186 [0.969411, 1.054761] |
+| SET p99.9 | 1.070044 [0.943918, 1.213023] | 0.847328 [0.804627, 0.892295] |
+| SET maximum | 1.144470 [1.001156, 1.308299] | 0.435568 [0.416449, 0.455564] |
+| CPU/SET | 0.996160 [0.991728, 1.000611] | 0.992753 [0.987967, 0.997561] |
+
+**192 MiB reduced SET p99.9 by 15.27% and the per-run maximum by 56.44%** relative to 64 MiB, both lower in 6/6 blocks. These are paired estimates, not ratios of the table medians. All 20 late SET pipelines were at 69 MiB; the 16 drain replies were at 192 MiB. Neither comparison rules out >5% regressions at GET or SET p95 and p99. Even the 192/64 SET p99 upper bound is 1.054761. Six blocks are exploratory, not a release test.
+
+#### P13 event timing
+
+Only the separate `diag` series used an instrumented server (`152af89e6669`) and SET trace client (`35b1a16df67d`). Join [forecast windows](azure-p13-windows-2026-12-30.csv) and [events](azure-p13-events-2026-12-30.csv) to probe SET rows by `id`. Times are relative to timed SET start on Linux `CLOCK_MONOTONIC`; `align_ns` reports the largest clock calibration span or discrepancy (at most 231 ns). GC pauses use approximate wall-clock conversion. `gc_start_us` and `gc_duration_us` are parallel lists. All windows select pipelines by **planned release**, not completion.
+
+Each SET trial started at 50,999,830 active bytes and grew by 101,999,252 bytes. Before measurement, forecast boundary `j` at `(j × limit_bytes − 50,999,830) × 30 / 101,999,252` seconds: **4.737986 and 24.476032 s** at 64 MiB, **6.280021 and 27.560102 s** at 69 MiB, none at 192 MiB. All 24 measured rotations started within 0.16 ms of their forecast. Count individual replies over 4 ms within ±100 ms of each forecast, including the other size's forecasts as controls. Each window covers 1,250 pipelines × 16 commands; each forecast column covers 12 windows (240,000 replies) per row.
+
+| Actual MiB | >4 ms at 64 MiB forecasts | >4 ms at 69 MiB forecasts | >4 ms in full runs |
+| ---: | ---: | ---: | ---: |
+| 64 | 9,696 | 80 | 19,225 |
+| 69 | 224 | 12,000 | 20,989 |
+| 192 | 0 | 224 | 7,200 |
+
+All 24 matching windows had slow replies. `peak_release_us` is the planned release of the pipeline containing the run maximum. Relative to the nearest actual rotation, these releases ranged from **−84 to +199 µs** across the 12 rotating processes. Their median dispatch lag was 69 µs. The 192 MiB control still had slow replies away from the boundaries.
+
+For a second check, use the **20 ms starting at each recorded event** (125 pipelines, 2,000 replies). For rotation, `start_us` precedes write drain; for background sync it precedes the file fsync, not the entire ticker cycle. None of these windows overlapped each other. Counts describe events nested within 18 processes, not independent trials.
+
+| Event (`kind`) | Events | Median duration ms | Windows with replies >4 ms | Replies >4 ms / total |
+| --- | ---: | ---: | ---: | ---: |
+| Rotation (`2`) | 24 | 11.412 | 24/24 | 20,944 / 48,000 |
+| Background file sync (`4`) | 540 | 9.480 | 10/540 | 784 / 1,080,000 |
+
+- During rotation, old-file fsync took 190,572 µs and [directory sync](../internal/bitcask/platform_unix.go) 78,520 µs out of 271,194 µs total. Component medians were 8,303.5 and 2,936.5 µs, new-file open and mirror setup 64.5 µs, sealing 18 µs. Write drain rounded to 0 µs. The 99.2% share uses sums, not sums of medians.
+- Every rotation window had a `max_after_dispatch_us` above 8 ms (last reply minus its own pipeline's dispatch lag). Late dispatch alone cannot explain the peaks. GC overlap rounded to zero for all 24 rotations. Only one overlapped any recorded `reserve` waits for `logMu` ≥100 µs. This identifies a stall on the [rotation path](#separating-rotation-from-periodic-sync), not the wait chain for every request.
+- **Keep the defaults.** 192 MiB postponed rotation beyond 30 s and changed active mirror memory. Median end-of-SET heap allocations in the probe were 220.5 / 171.8 / 328.8 MiB at 64 / 69 / 192 MiB. Test through multiple real rotations before recommending a size. Investigate preparing the next file ahead of time without weakening file or directory durability; this alone would not remove the old-file sync. Recheck [rotated recovery](release.md#p13-rotated-crash-prefix-checks) and confirm any optimization in fresh uninstrumented pairs.
 
 ### P08 routing audit
 

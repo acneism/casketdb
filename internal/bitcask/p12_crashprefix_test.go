@@ -22,6 +22,28 @@ func copyLogPrefixes(t *testing.T, seed string, sizes ...int64) string {
 	return dir
 }
 
+func checkCrossLogRecovery(t *testing.T, dir string, opts Options, keys []string, want string) {
+	t.Helper()
+	check := func(merge bool) {
+		t.Helper()
+		db := mustOpen(t, dir, opts)
+		defer mustClose(t, db)
+		for _, key := range keys {
+			expect(t, db, key, want)
+		}
+		if n := db.Len(); n != len(keys) {
+			t.Fatalf("keys = %d, want %d", n, len(keys))
+		}
+		if merge {
+			if err := db.Merge(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check(true)
+	check(false)
+}
+
 // Model retained prefixes during one atomic Update, not loss of a synced
 // write after ACK. With SyncAlways, no marker can precede a durable part.
 func TestP12AlwaysCrossLogPrefixMatrix(t *testing.T) {
@@ -81,21 +103,7 @@ func TestP12AlwaysCrossLogPrefixMatrix(t *testing.T) {
 					n /= 3
 				}
 				dir := copyLogPrefixes(t, seed, sizes[:]...)
-				for reopen := range 2 {
-					got := mustOpen(t, dir, opts)
-					for _, key := range keys {
-						expect(t, got, key, want)
-					}
-					if n := got.Len(); n != logs {
-						t.Fatalf("open %d: keys = %d, want %d", reopen+1, n, logs)
-					}
-					if reopen == 0 {
-						if err := got.Merge(); err != nil {
-							t.Fatal(err)
-						}
-					}
-					mustClose(t, got)
-				}
+				checkCrossLogRecovery(t, dir, opts, keys[:], want)
 			})
 		}
 	}

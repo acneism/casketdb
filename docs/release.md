@@ -12,6 +12,17 @@ Download the archive for your machine and `SHA256SUMS` from the **same release**
 
 To test without publishing, choose **Run workflow** and leave **Publish a new nightly pre-release from main** unchecked. To publish manually, choose `main` and check the box. Other branches cannot publish through this workflow.
 
+## P13 rotated crash-prefix checks
+
+The [P13 test](../internal/bitcask/p13_rotationprefix_test.go) extends the [P12 matrix](#p12-crash-prefix-checks) across file boundaries. In a disposable four-log database with `SyncAlways`, set `MaxFileSize = 1` to force each log's old value, transaction part and commit marker into three successive files. Close the fixture and use a fresh copy per case. Each target file can be absent, empty, one byte short or complete.
+
+- **Parts:** remove all markers and vary the four part files. All 256 cases must recover four old values.
+- **Markers:** keep every part complete and vary the four marker files. All 81 cases without an intact marker must recover four old values. The other 175 must recover four new values.
+
+Check values and cardinality on first open and again after merge, close and reopen. The two phases share the complete-parts/no-marker-files boundary: 512 cases, 511 distinct file states. This is a conservative model of intermediate states under [the two sync barriers](persistence.md#standalone-crash-contract), not a physical power-loss test or permission to lose a synced write. It does not change the `everysec` contract.
+
+On `614e3ac` plus these tests, Go 1.27.5: `go test -timeout 20m -count=1 ./internal/bitcask` passed on Windows amd64. On Linux amd64 under WSL2, `go test -race -count=2 -run '^TestP1[23]' ./internal/bitcask` passed **1,024/1,024 P13** and **442/442 P12** cases. The full `go test -race -count=1 ./internal/bitcask` also passed.
+
 ## P12 crash-prefix checks
 
 The [P12 tests](../internal/bitcask/p12_crashprefix_test.go) exercise the storage engine's atomic `DB.Update` path, not a pipeline of independent SETs. Start with synced old values, perform one atomic overwrite under `SyncAlways`, close the fixture, and truncate **a fresh copy** for each possible outcome below. The retained prefixes represent intermediate states during the transaction, not permission to lose an acknowledged `always` write.
