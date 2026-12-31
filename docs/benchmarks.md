@@ -1,6 +1,6 @@
 # Benchmarks
 
-Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count) · [P12 CPU replay](#p12-server-cpu-per-set) · [P12 one versus four logs](#azure-p12-one-versus-four-logs) · [P13 rotation timing audit](#p13-rotation-timing-audit) · [P13 rotation diagnostics](#azure-p13-rotation-diagnostics). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
+Azure results: [first GET/SET A/A pilot](#azure-getset-aa-pilot) · [P10 A/A and candidate comparison](#azure-p10-protocol) · [P11 SET controls and log count](#azure-p11-set-controls-and-log-count) · [P12 CPU replay](#p12-server-cpu-per-set) · [P12 one versus four logs](#azure-p12-one-versus-four-logs) · [P13 rotation timing audit](#p13-rotation-timing-audit) · [P13 rotation diagnostics](#azure-p13-rotation-diagnostics) · [P14 rotation preflush](#azure-p14-rotation-preflush). None measured Redis. The local measurements used one AMD Ryzen 5 3500U laptop (4 cores, 8 threads) running Windows 10 and Linux under WSL2. The write measurements, the earlier Redis and etcd comparison and the [GitHub Actions control](#pipeline-benchmark-control) are separate experiments.
 
 ## Azure GET/SET A/A pilot
 
@@ -637,6 +637,80 @@ For a second check, use the **20 ms starting at each recorded event** (125 pipel
 - During rotation, old-file fsync took 190,572 µs and [directory sync](../internal/bitcask/platform_unix.go) 78,520 µs out of 271,194 µs total. Component medians were 8,303.5 and 2,936.5 µs, new-file open and mirror setup 64.5 µs, sealing 18 µs. Write drain rounded to 0 µs. The 99.2% share uses sums, not sums of medians.
 - Every rotation window had a `max_after_dispatch_us` above 8 ms (last reply minus its own pipeline's dispatch lag). Late dispatch alone cannot explain the peaks. GC overlap rounded to zero for all 24 rotations. Only one overlapped any recorded `reserve` waits for `logMu` ≥100 µs. This identifies a stall on the [rotation path](#separating-rotation-from-periodic-sync), not the wait chain for every request.
 - **Keep the defaults.** 192 MiB postponed rotation beyond 30 s and changed active mirror memory. Median end-of-SET heap allocations in the probe were 220.5 / 171.8 / 328.8 MiB at 64 / 69 / 192 MiB. Test through multiple real rotations before recommending a size. Investigate preparing the next file ahead of time without weakening file or directory durability; this alone would not remove the old-file sync. Recheck [rotated recovery](release.md#p13-rotated-crash-prefix-checks) and confirm any optimization in fresh uninstrumented pairs.
+
+### Azure P14 rotation preflush
+
+**At 100,000 SET/s, requesting a background file sync with 384 KiB left reduced SET p99.9 by 9.04% and the per-run maximum by 24.35%.** Saturated SET throughput changed by +0.025% (95% CI −0.258% to +0.309%). Only 384 KiB passed all the prespecified checks. This is a candidate for confirmation, not a default change. The experiment measured end-to-end latency, not time inside rotation.
+
+#### P14 design and accounting
+
+- **Hypothesis.** In the [P13 events](azure-p13-events-2026-12-30.csv), subtract the end of the preceding completed background sync in the same process from each rotation start. The correlation of this gap with old-file sync duration was 0.858 across 24 rotations, but −0.177 after centering both variables within each file size × rotation number. The gap is not a dirty-byte count. P14 tests an intervention rather than assuming a causal relationship.
+- **Candidate.** All arms used the same experimental build, including off. The only difference was `-experimental-rotation-preflush-bytes` (0, 131072, 393216 or 1048576). This is not a release flag. A single worker takes at most one queued request per file, checks file and policy again when selecting the descriptor and shares the ordinary sync path. It does not precreate a visible file or replace [write drain, old-file fsync or directory sync](../internal/bitcask/group.go). No comparison of the disabled patch against stock RC.
+- **Build.** Go 1.27.5 linux/amd64, production sources `52ee8f8` (unchanged at `4bfc47b`), reviewed patch SHA-256 `7b2c7176168cca5ebb91ea0b790bd69c12baff22969396c3448618ae7b24a018`. SHA-256 prefixes: experimental server `55b3da95f43e`, client `bec011b34731`, unmodified restart server `9bcdc049b3f4`. No profiler or event probe.
+- **Host.** 2026-12-30 UTC, Azure Sweden Central, `Standard_B4s_v2`, Xeon Platinum 8370C, Ubuntu 24.04, `7.0.0-1017-azure`. SMT siblings 0–1 served requests and 2–3 ran the client and pacer, `GOMAXPROCS=2` each. Ext4 on the 30 GiB Standard SSD LRS OS disk, ReadWrite caching, 500 IOPS and 100 MB/s. A separate 2+2 session, not the 4+4 release comparison.
+- **Workload.** Repeat the [P12 traces](#azure-p12-one-versus-four-logs) with one log, `everysec`, automatic merge off, 64 MiB files, 50 connections × depth 16. Each process used a fresh synced, digest-checked copy of stopped snapshot `8fb1974fa3d9` (one million non-expiring 10-byte keys, three-byte values). GET hits preceded SET overwrites. X/Y select directory and port 26471/26472 together.
+- **Timing.** Scheduled: offer 100,000/s for 8 s GET and 30 s SET after 80,000 and 500,000 warm-up commands. Latency starts at planned release. Saturation: 160,000 warm-up then 1.6 million timed GETs (`count / seconds`), then 5 s warm-up and 30 s timed SET; latency starts at pipeline send. For `load` and `long`, divide `sum(per_second)` by the scheduled duration, excluding `drain`. Check `sum(per_second) + drain = count`. Full-run latencies include drain. CSV latency and dispatch lag are in µs.
+
+| Stage and CSV | UTC | Trials | Checked replies | During drain | Rotations | Guest iowait |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [paceaa](azure-p14-aa-2026-12-30.csv) | 21:40:40–21:53:47 | 16 | 60,800,000 | 32 | 32 | 0.397% |
+| [sataa](azure-p14-aa-2026-12-30.csv) | 21:56:00–22:17:14 | 24 | 512,081,040 | 19,200 | 240 | 1.974% |
+| [paceab](azure-p14-screen-2026-12-30.csv) | 22:21:59–23:01:21 | 48 | 182,400,000 | 256 | 96 | 0.344% |
+| [satab](azure-p14-screen-2026-12-30.csv) | 23:05:35–23:33:55 | 32 | 682,757,472 | 25,571 | 320 | 2.018% |
+
+All **1,438,038,512 replies** (including 45,059 in drain) and **120 million reads after clean restart** passed. No scheduled work skipped. `id` identifies a process; count `restart_reads` only on SET. Repeated overwrites use the same final value per key. This checks final state, not each intermediate write or power-loss durability. Azure Monitor covered all 114 overlapping minutes for CPU and credits, 90 for disk IOPS and 98 for bandwidth. Credits remaining 99.99–124.96; peak minute averages 55.16% CPU, 6% of IOPS and 27% of bandwidth. No guest steal or added cgroup throttling. Missing samples and minute averages cannot exclude brief stalls.
+
+#### P14 pilots and decision rules
+
+Pair within `stage`, `op`, `block`. Use geometric means of ratios and two-sided 95% Student t intervals on paired log ratios (7 or 11 degrees of freedom). A/A compares B/A, both off. Cross AB/BA with A in X/Y equally. Require SET rate intervals inside [0.99, 1.01] in each mode, and scheduled GET as well. Both pilots passed. Scheduled rates check delivery of the offer, not capacity or latency equivalence.
+
+| A/A | Pairs | Rate B/A [95%] | p95 B/A [95%] | p99 B/A [95%] | Log SD: rate / p95 / p99 / p99.9 |
+| --- | ---: | --- | --- | --- | --- |
+| Scheduled GET | 8 | 1.000005 [0.999993, 1.000017] | 1.15436 [0.71639, 1.86008] | 1.05071 [0.95383, 1.15744] | 0.00001 / 0.57065 / 0.11571 / 0.09497 |
+| Scheduled SET | 8 | 1 [1, 1] | 0.82991 [0.47081, 1.46291] | 1.01106 [0.92402, 1.10630] | 0 / 0.67805 / 0.10768 / 1.33943 |
+| Saturated GET | 12 | 1.000654 [0.993317, 1.008045] | 1.00768 [0.98850, 1.02723] | 1.02208 [0.98368, 1.06199] | 0.01158 / 0.03025 / 0.06028 / 0.15408 |
+| Saturated SET | 12 | 1.000291 [0.998559, 1.002026] | 0.99884 [0.99534, 1.00236] | 0.99233 [0.98059, 1.00420] | 0.00273 / 0.00553 / 0.01872 / 0.32535 |
+
+- **Noise and sizing.** Scheduled A/A SET p99.9 was 113.00 and 45.37 ms in trials `102` and `103`, accounting for 1,288 of 1,320 pipelines dispatched ≥8 ms late. Keep both trials. The p99.9 B/A interval was [0.63815, 5.99188]. With unrounded log SD `s`, `ceil(((1.959964 + 0.841621) × s / ln(target))²)` suggested 1,269 blocks for scheduled SET p99.9 (target 0.90) and one for saturated SET rate (0.97). Rounding up to a multiple of four and limiting to 8–12 fixed **12 and 8** before A/B. The scheduled sample is far below that noisy pilot estimate.
+- **Screen.** Prespecify 384 KiB as primary; 128 and 1024 KiB are exploratory. Each block has all four settings once. Balance position and immediate predecessor within groups of four blocks (Williams design), and X/Y overall. Seeds `41420261231` through `41420261234` in stage order. Compare each setting with off in the same block. No exclusions, pooling with pilots or earlier sessions, or multiplicity correction.
+- **Pass criteria.** Scheduled SET p99.9 and maximum upper bounds <1; saturated SET rate lower bound ≥0.97; every GET and SET p95 and p99 upper bound ≤1.05 in both modes. A failure to rule out a regression is not evidence of one.
+
+#### P14 paired results
+
+SET medians across processes. The maximum column is the median of per-run maxima, not the worst reply across all runs. CPU is server `(user_ns + system_ns) / count` from the warm-up boundary through drain, including background work. `fsyncs` counts successful file syncs of all kinds, not directory syncs or physical IOPS.
+
+| Mode | KiB left | SET/s | p50 ms | p95 ms | p99 ms | p99.9 ms | Max ms | CPU ns/SET | Fsyncs / rotations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scheduled | Off | 100,000 | 0.1405 | 0.6613 | 2.0182 | 4.5182 | 14.6177 | 3,963.3 | 32 / 2 |
+| Scheduled | 128 | 100,000 | 0.1403 | 0.5139 | 1.9067 | 3.9230 | 8.6924 | 3,976.7 | 34 / 2 |
+| Scheduled | 384 | 100,000 | 0.1401 | 0.5055 | 2.0029 | 4.0263 | 10.9661 | 3,970.0 | 34 / 2 |
+| Scheduled | 1024 | 100,000 | 0.1400 | 0.6143 | 2.0048 | 3.9694 | 11.1333 | 3,980.0 | 34 / 2 |
+| Saturated | Off | 658,558 | 0.9788 | 2.6707 | 4.6818 | 19.3124 | 157.2408 | 2,902.9 | 40 / 10 |
+| Saturated | 128 | 657,849 | 0.9782 | 2.6729 | 4.6856 | 16.8049 | 171.0523 | 2,904.2 | 44 / 10 |
+| Saturated | 384 | 657,825 | 0.9787 | 2.6745 | 4.7090 | 15.6148 | 165.5689 | 2,904.4 | 45 / 10 |
+| Saturated | 1024 | 658,211 | 0.9787 | 2.6738 | 4.6620 | 15.4289 | 166.9392 | 2,904.1 | 44 / 10 |
+
+Paired ratios to off [95%], **not** ratios of the medians above:
+
+| Metric | 128 KiB | 384 KiB (primary) | 1024 KiB |
+| --- | --- | --- | --- |
+| Scheduled SET p99.9 | 0.86035 [0.80897, 0.91498] | 0.90965 [0.85692, 0.96562] | 0.90273 [0.85993, 0.94767] |
+| Scheduled SET maximum | 0.62803 [0.55834, 0.70643] | 0.75651 [0.66141, 0.86529] | 0.78360 [0.69880, 0.87869] |
+| Scheduled CPU/SET | 1.00389 [0.99639, 1.01144] | 1.00153 [0.99805, 1.00503] | 1.00173 [0.99623, 1.00726] |
+| Saturated SET/s | 0.99937 [0.99525, 1.00350] | 1.00025 [0.99742, 1.00309] | 0.99954 [0.99677, 1.00233] |
+| Saturated CPU/SET | 1.00031 [0.99797, 1.00265] | 1.00010 [0.99794, 1.00226] | 0.99972 [0.99602, 1.00343] |
+| Saturated SET p99.9 | 0.88848 [0.68093, 1.15928] | 0.86022 [0.70369, 1.05157] | 0.85433 [0.63934, 1.14161] |
+| Saturated SET maximum | 1.12721 [0.72451, 1.75372] | 1.09900 [0.78031, 1.54787] | 1.20138 [0.94004, 1.53538] |
+
+| Upper 95% bounds vs off (p95 / p99) | Scheduled GET | Scheduled SET | Saturated GET | Saturated SET |
+| --- | --- | --- | --- | --- |
+| 128 KiB | 0.95849 / 0.97728 | **1.08913** / 0.97954 | 1.00842 / 1.00513 | 1.00408 / 1.01816 |
+| 384 KiB | 1.02572 / 1.01314 | 1.00404 / 0.99824 | 1.02859 / 1.04617 | 1.00404 / 1.01635 |
+| 1024 KiB | **1.30152** / **1.05534** | **1.10773** / 1.00539 | 1.01285 / 1.00593 | 1.00553 / 1.01109 |
+
+- **384 KiB:** scheduled SET p99.9 fell in 10/12 blocks and maximum in 11/12. Splitting by whether 384 ran before or after off (six blocks each), p99.9 ratios were 0.862 / 0.959 and maximum ratios 0.694 / 0.825. Both orders favored preflush, but effect size varied. Median p99 dispatch lag was 1.482 ms off and 1.444 ms at 384 KiB. All 30 late pipelines in `paceab` were SETs with preflush off; drain replies were 160 off and 96 at 1024 KiB.
+- **128 KiB** had the largest scheduled tail reductions but missed the SET p95 bound. **1024 KiB** missed three scheduled bounds. GET preceded all writes and had no file syncs; its variation is a control, not evidence that preflush accelerated reads.
+- **Cost and limits.** At 384 KiB, file syncs increased by 6.25% under scheduled load and 10.87% at saturation. Rotation counts did not fall. Saturated p99.9 and maximum intervals include 1 for every setting; the data do not rule out worse peaks under saturation. Confirm 384 KiB against off in an independent session, time the actual rotation phases separately and repeat [recovery checks](release.md#p13-rotated-crash-prefix-checks) before considering a release change.
 
 ### P08 routing audit
 
