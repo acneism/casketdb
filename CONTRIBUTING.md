@@ -162,6 +162,12 @@ Handle every error. When ignoring one is right, say so with `_ =`. The linter do
 - Open a pull request from a branch. Say what changed and how you tested it: Windows, Linux, `-race`.
 - Update the documentation in [docs/](docs/README.md) and the [changelog](CHANGELOG.md) together with the code. Use the [release checklist](docs/release.md) before promoting a candidate.
 
+### Publishing to all three hosts
+
+Maintainers with `origin` (GitHub), `tangled` and `bitbucket` configured can run `bash push-all.sh --dry-run` from the repository root to preview, then `bash push-all.sh` to publish. On Windows, use Git Bash.
+
+The script pushes the current branch tip to the same branch name on all three hosts in parallel. It does not force updates, push tags or change the upstream. It checks that all remotes exist before starting. If a push fails, the script reports which host failed and exits nonzero. Successful pushes are not rolled back; fix the issue and rerun. Branch protection still applies.
+
 ## Where to start reading
 
 [Architecture](docs/architecture.md) describes the packages, the write and read paths, and the on-disk format. The [architecture decisions](docs/adr/README.md) explain why; a change that reverses one, or makes a new choice of the same weight, adds a record there.
